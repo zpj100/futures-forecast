@@ -27,7 +27,7 @@ import java.util.Set;
 public class Store extends SQLiteOpenHelper {
 
     private static final String NAME = "futures.db";
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;   // v3.0: 新增 users 登录账号表
     private static Store inst;
 
     /** 应用级 Context：迁移 / 诊断需要从 assets 复制 seed.db。 */
@@ -87,6 +87,7 @@ public class Store extends SQLiteOpenHelper {
         db.execSQL("CREATE INDEX idx_fc_created ON forecasts(created_at DESC)");
         db.execSQL("CREATE INDEX idx_kline_q ON kline(code, period, ts DESC)");
         db.execSQL("CREATE INDEX idx_ticks_q ON ticks(code, ts DESC)");
+        createUsers(db);
     }
 
     @Override
@@ -95,6 +96,71 @@ public class Store extends SQLiteOpenHelper {
         if (oldV < 2) {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_fc_created ON forecasts(created_at DESC)");
         }
+        if (oldV < 2) createUsers(db);
+    }
+
+    private static void createUsers(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS users("
+                + "username TEXT PRIMARY KEY, salt TEXT NOT NULL, pwd_hash TEXT NOT NULL,"
+                + " is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)");
+    }
+
+    // ---------------- users（v3.0 登录账号，密码只存 PBKDF2 加盐哈希） ----------------
+
+    public static final String ADMIN_USER = "admin";
+    /** 内置 admin 初始密码；PBKDF2 哈希在 AuthHelper 生成，明文不入库。 */
+    public static final String ADMIN_PASS = "admin@123456";
+
+    public boolean hasUser(String username) {
+        Cursor c = getReadableDatabase().rawQuery(
+                "SELECT 1 FROM users WHERE username=?", new String[]{username});
+        try { return c.moveToNext(); } finally { c.close(); }
+    }
+
+    public boolean addUser(String username, String salt, String hash,
+                           boolean isAdmin) {
+        if (username == null || username.trim().isEmpty()) return false;
+        ContentValues cv = new ContentValues();
+        cv.put("username", username.trim());
+        cv.put("salt", salt);
+        cv.put("pwd_hash", hash);
+        cv.put("is_admin", isAdmin ? 1 : 0);
+        cv.put("created_at", System.currentTimeMillis());
+        return getWritableDatabase().insertWithOnConflict("users", null, cv,
+                SQLiteDatabase.CONFLICT_IGNORE) > 0;
+    }
+
+    /** 返回 {salt,hash,is_admin}；无此用户返回 null。 */
+    public String[] user(String username) {
+        Cursor c = getReadableDatabase().rawQuery(
+                "SELECT salt,pwd_hash,is_admin FROM users WHERE username=?",
+                new String[]{username});
+        try {
+            if (c.moveToNext()) {
+                return new String[]{c.getString(0), c.getString(1),
+                        String.valueOf(c.getInt(2))};
+            }
+            return null;
+        } finally { c.close(); }
+    }
+
+    public JSONArray listUsers() {
+        JSONArray arr = new JSONArray();
+        Cursor c = getReadableDatabase().rawQuery(
+                "SELECT username,is_admin,created_at FROM users"
+                        + " ORDER BY is_admin DESC, username ASC", null);
+        try {
+            while (c.moveToNext()) {
+                JSONObject o = new JSONObject();
+                try {
+                    o.put("username", c.getString(0));
+                    o.put("is_admin", c.getInt(1) != 0);
+                    o.put("created_at", c.getLong(2));
+                } catch (Exception ignored) {}
+                arr.put(o);
+            }
+        } finally { c.close(); }
+        return arr;
     }
 
     // ---------------- ticks ----------------

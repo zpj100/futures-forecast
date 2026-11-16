@@ -24,6 +24,7 @@
     crossTimer: 0,
     crossActive: false, // 按住十字星期间冻结曲线跟随
     predBusy: false,
+    auth: { ready: false, user: '', admin: false },  // v3.0 登录会话
     lastSig: null,       // 上次渲染的「数据 + 视图」签名，5 秒定时拉取无变化时跳过重建
     // 服务端对照开关：on/base 持久化到 localStorage，snap 为最近一次成功快照
     server: {
@@ -1198,6 +1199,41 @@
     return dbJson(raw, '本地库状态');
   }
 
+  /** 服务端 ts 索引（索引对比同步第一步）；只回传 ts，体积极小。 */
+  function dbIndex(code, period) {
+    var r = dbGet('/api/db/index?code=' + encodeURIComponent(code)
+      + '&period=' + encodeURIComponent(period));
+    if (r.__err) return r;
+    return { ts: (r.ts || []).map(Number) };
+  }
+
+  /** 本地 ts 索引（Native.localIndex）。 */
+  function dbLocalIndex(code, period) {
+    if (!N || typeof N.localIndex !== 'function') return { __err: '当前环境不支持 Native.localIndex' };
+    var raw;
+    try { raw = N.localIndex(code, period); } catch (e) { return { __err: dbHint(e) }; }
+    var o = dbJson(raw, '本地索引');
+    if (o.__err) return o;
+    return { ts: (o.ts || []).map(Number) };
+  }
+
+  /** 按 ts 列表拉取服务端差异 bar（POST /api/db/bars，单次≤300）。 */
+  function dbBars(code, period, tsArr) {
+    var body;
+    try { body = JSON.stringify({ code: code, period: period, ts: tsArr }); }
+    catch (e) { return { __err: '差异请求序列化失败' }; }
+    return dbPost('/api/db/bars', body);
+  }
+
+  /** 按 ts 列表从本地取 bar（Native.localBarsByTs），供上推差异。 */
+  function dbLocalBars(code, period, tsArr) {
+    if (!N || typeof N.localBarsByTs !== 'function') return { __err: '当前环境不支持 Native.localBarsByTs' };
+    var raw;
+    try { raw = N.localBarsByTs(code, period, JSON.stringify(tsArr)); }
+    catch (e) { return { __err: dbHint(e) }; }
+    return dbJson(raw, '本地差异 bar');
+  }
+
   function dbExport(code, period, since, limit) {
     if (!N || typeof N.exportBars !== 'function') return { __err: '当前环境不支持 Native.exportBars' };
     var raw;
@@ -1289,10 +1325,17 @@
   }
 
   /** 与服务端同步：分片异步（每批一个 setTimeout tick），单批失败跳过且绝不中断整体。 */
+  /** v3.0 索引对比同步：先拉/算 ts 索引，再只传差异 bar。
+   *  两个方向独立开关：syncDownOn（服务器→手机）/ syncUpOn（手机→服务器）。 */
   function dbSyncStart() {
     if (S.db.busy) return;
     if (DEMO || !N) { dbInfo('演示模式（浏览器预览）不支持数据库同步', 'err'); return; }
+    if (N.authValid && !N.authValid()) { dbInfo('登录已过期，请重新登录后再同步', 'err'); return; }
     saveDbBase();
+    var downOn = !!($('#syncDownOn') && $('#syncDownOn').checked);
+    var upOn = !!($('#syncUpOn') && $('#syncUpOn').checked);
+    if (!downOn && !upOn) { dbInfo('请先开启「下拉更新」或「上推更新」至少一个方向', 'err'); return; }
+
     S.db.busy = true;
     S.db.warns = [];
     S.db.failedBatches = 0;
@@ -1300,158 +1343,116 @@
 
     // 先配地址（不开对照），服务端整体不可达时快速失败并给可操作提示
     var e0 = dbApplyBase(S.db.base, false);
-    if (e0) {
-      dbSyncEnd('地址无效或无法保存：' + e0 + '\n' + DB_HINT, true);
-      return;
-    }
-    var local = dbLocal();
-    if (local.__err) dbWarn('本地库状态读取失败：' + local.__err + '（各组合按首次同步 since=0 处理）');
+    if (e0) { dbSyncEnd('地址无效或无法保存：' + e0 + '\n' + DB_HINT, true); return; }
     var srv = dbGet('/api/db/status');
-    if (srv.__err) {
-      dbSyncEnd('服务端数据库不可达：' + srv.__err + '\n' + DB_HINT, true);
-      return;
-    }
+    if (srv.__err) { dbSyncEnd('服务端数据库不可达：' + srv.__err + '\n' + DB_HINT, true); return; }
 
-    var localPeriods = local.periods || {};
     var combos = [];
-    DB_CODES.forEach(function (code) {
-      DB_DOWN_PERIODS.forEach(function (p) {
-        var v = localPeriods[code + '|' + p];
-        var mx = v && v.max !== undefined ? Number(v.max) : 0;
-        if (!isFinite(mx) || mx < 0) mx = 0;
-        combos.push({ dir: 'down', code: code, period: p, since: mx, page: 0 });
+    if (downOn) {
+      DB_CODES.forEach(function (code) {
+        DB_DOWN_PERIODS.forEach(function (p) { combos.push({ dir: 'down', code: code, period: p }); });
       });
-    });
-    DB_CODES.forEach(function (code) {
-      DB_UP_PERIODS.forEach(function (p) {
-        combos.push({ dir: 'up', code: code, period: p, since: 0, page: 0 });
+    }
+    if (upOn) {
+      DB_CODES.forEach(function (code) {
+        DB_UP_PERIODS.forEach(function (p) { combos.push({ dir: 'up', code: code, period: p }); });
       });
-    });
+    }
     var M = combos.length;
     var ci = 0, done = 0;
-    var stat = { down: 0, up: 0, net: 0 };
+    var stat = { down: 0, up: 0, net: 0, idxDown: 0, idxUp: 0 };
 
-    dbInfo('已连接服务端，开始双向增量同步（共 ' + M + ' 个组合）…', '');
+    dbInfo('已连接服务端，索引对比同步（' + (downOn ? '下拉' : '') + (downOn && upOn ? ' + ' : '')
+      + (upOn ? '上推' : '') + '，共 ' + M + ' 组合）…', '');
     progSet('#dbProgWrap', 0, '准备同步…', 'indet');
 
     function label(c) {
       return '第 ' + (done + 1) + '/' + M + ' 批 · ' + (c.dir === 'down' ? '下拉' : '上推')
-        + ' · ' + c.code + ' ' + c.period + (c.page > 0 ? ' · 第 ' + (c.page + 1) + ' 页' : '');
+        + ' · ' + c.code + ' ' + c.period;
     }
     function nextCombo() { ci++; done++; }
     function advance() { setTimeout(step, 0); }
+    function toSet(arr) {
+      var s = {};
+      for (var i = 0; i < arr.length; i++) s[String(arr[i])] = true;
+      return s;
+    }
 
     function step() {
       if (ci >= M) { dbSyncEnd(null, false, stat); return; }
       var c = combos[ci];
       var lb = label(c);
-      progSet('#dbProgWrap',
-        Math.round((done + Math.min(0.9, c.page / DB_MAX_BATCH)) / M * 100), lb, '');
+      progSet('#dbProgWrap', Math.round(done / M * 100), lb, '');
       dbInfo(lb, '');
 
+      // 第一步：取两端索引
+      var si = dbIndex(c.code, c.period);
+      if (si.__err) { dbWarn(lb + ' 服务端索引失败：' + si.__err); nextCombo(); advance(); return; }
+      var li = dbLocalIndex(c.code, c.period);
+      if (li.__err) { dbWarn(lb + ' 本地索引失败：' + li.__err); nextCombo(); advance(); return; }
+      var sSet = toSet(si.ts || []);
+      var lSet = toSet(li.ts || []);
+
       if (c.dir === 'down') {
-        // 秒级（1s/30s）走既有 tail-only：手机本机采集为真源，只拉比本地新的尾部，
-        // 避免把服务端快照反向覆盖手机自己的实时采集点。
-        if (c.period === '1s' || c.period === '30s') {
-          var path = '/api/db/export?code=' + encodeURIComponent(c.code)
-            + '&period=' + encodeURIComponent(c.period)
-            + '&since=' + encodeURIComponent(c.since) + '&limit=' + DB_LIMIT;
-          var r = dbGet(path);
-          if (r.__err) { dbWarn(lb + ' 失败：' + r.__err); nextCombo(); advance(); return; }
+        // 差异 = 服务端有、本地无 → 只拉这些 bar（索引对比，不全量翻页）
+        var missing = (si.ts || []).filter(function (t) { return !lSet[String(t)]; });
+        stat.idxDown += missing.length;
+        if (!missing.length) { nextCombo(); advance(); return; }
+        var mi = 0, batch = 0;
+        function downPage() {
+          if (mi >= missing.length) { nextCombo(); advance(); return; }
+          var part = missing.slice(mi, mi + 300);
+          var r = dbBars(c.code, c.period, part);
+          if (r.__err) { dbWarn(lb + ' 差异 bar 拉取失败：' + r.__err); nextCombo(); advance(); return; }
           var bars = r.bars || [];
           if (bars.length) {
-            var added = dbImport(c.code, c.period, bars);
-            if (added === -1) { dbWarn(lb + ' importBars 返回失败'); nextCombo(); advance(); return; }
-            stat.down += bars.length;
-            if (added > 0) stat.net += added;
-          }
-          c.page++;
-          var ns = Number(r.next_since);
-          var more = !!r.has_more && c.page < DB_MAX_BATCH && isFinite(ns) && ns > c.since;
-          if (more) c.since = ns;
-          else {
-            if (r.has_more && c.page >= DB_MAX_BATCH) dbWarn(lb + ' 达到单组合 30 批上限，剩余留待下次');
-            else if (r.has_more) dbWarn(lb + ' 分页游标未前进，提前结束该组合');
-            nextCombo();
-          }
-          advance();
-          return;
-        }
-
-        // 分钟级及以上（1m/5m/15m/30m/60m/1d）：以服务端权威序列为准，
-        // 全量分页拉取（since=0 → 翻页直到 has_more 为 false）并幂等补缺，
-        // 彻底消除「老于 3 天」的历史断点。服务端内盘原生 5m/15m/30m/60m
-        // 含数周~数月的连续历史，外盘 AHD 与 1m 受源站上限约 2.8 天。
-        // 1s/30s 仍是本机实时采集真源，维持 tail-only（见上方分支）。
-        // importBars 单次上限 300 根：每页内部再按 300 切片写入。
-        var since = 0, pages = 0;
-        while (true) {
-          var pPath = '/api/db/export?code=' + encodeURIComponent(c.code)
-            + '&period=' + encodeURIComponent(c.period)
-            + '&since=' + since + '&limit=' + DB_LIMIT;
-          var rr = dbGet(pPath);
-          if (rr.__err) { dbWarn(lb + ' 失败：' + rr.__err); break; }
-          var rbars = rr.bars || [];
-          if (rbars.length) {
             var CH = 300, bi = 0;
-            while (bi < rbars.length) {
-              var chunk = rbars.slice(bi, bi + CH);
-              var added = dbImport(c.code, c.period, chunk);
-              if (added === -1) {
-                dbWarn(lb + ' importBars 返回失败（第 ' + (pages + 1) + ' 页）');
-                break;
-              }
-              stat.down += chunk.length;
+            while (bi < bars.length) {
+              var added = dbImport(c.code, c.period, bars.slice(bi, bi + CH));
+              if (added === -1) { dbWarn(lb + ' importBars 失败'); break; }
+              stat.down += Math.min(CH, bars.length - bi);
               if (added > 0) stat.net += added;
               bi += CH;
             }
           }
-          pages++;
-          c.page = pages;
-          var nns = Number(rr.next_since);
-          var more = !!rr.has_more && isFinite(nns) && nns > since;
-          if (!more) {
-            if (rr.has_more) dbWarn(lb + ' 分页游标未前进，提前结束该组合');
-            break;
-          }
-          since = nns;
-          if (pages > 200) { dbWarn(lb + ' 达到 200 页上限，提前结束该组合'); break; }
+          mi += part.length; batch++;
+          progSet('#dbProgWrap', Math.round((done + mi / missing.length) / M * 100),
+            lb + ' · 差异 ' + mi + '/' + missing.length, '');
+          setTimeout(downPage, 0);
         }
-        nextCombo();
-        advance();
+        downPage();
         return;
       }
 
-      // 上推：本地 exportBars 翻页 → serverPost /api/db/import
-      var ex = dbExport(c.code, c.period, c.since, DB_LIMIT);
-      if (ex.__err) { dbWarn(lb + ' 失败：' + ex.__err); nextCombo(); advance(); return; }
-      var upBars = ex.bars || [];
-      if (upBars.length) {
+      // 上推：差异 = 本地有、服务端无 → 只传这些 bar
+      var extra = (li.ts || []).filter(function (t) { return !sSet[String(t)]; });
+      stat.idxUp += extra.length;
+      if (!extra.length) { nextCombo(); advance(); return; }
+      var ei = 0;
+      function upPage() {
+        if (ei >= extra.length) { nextCombo(); advance(); return; }
+        var part = extra.slice(ei, ei + 300);
+        var loc = dbLocalBars(c.code, c.period, part);
+        if (loc.__err) { dbWarn(lb + ' 本地差异 bar 读取失败：' + loc.__err); nextCombo(); advance(); return; }
+        var bars = loc.bars || [];
+        if (!bars.length) { ei += part.length; setTimeout(upPage, 0); return; }
         var body;
-        try {
-          body = JSON.stringify({ code: c.code, period: c.period, bars: upBars, source: 'app' });
-        } catch (e) { body = null; }
-        if (!body) { dbWarn(lb + ' 上推数据序列化失败'); nextCombo(); advance(); return; }
+        try { body = JSON.stringify({ code: c.code, period: c.period, bars: bars, source: 'app' }); }
+        catch (e) { dbWarn(lb + ' 上推序列化失败'); nextCombo(); advance(); return; }
         var pr = dbPost('/api/db/import', body);
         if (pr.__err || pr.ok === false) {
           dbWarn(lb + ' 上推失败：' + (pr.__err || pr.note || '服务端未确认'));
           nextCombo(); advance(); return;
         }
-        stat.up += upBars.length;
+        stat.up += bars.length;
         var a = Number(pr.added);
         if (isFinite(a) && a > 0) stat.net += a;
+        ei += part.length;
+        progSet('#dbProgWrap', Math.round((done + ei / extra.length) / M * 100),
+          lb + ' · 差异 ' + ei + '/' + extra.length, '');
+        setTimeout(upPage, 0);
       }
-      c.page++;
-      var ns2 = Number(ex.next_since);
-      var more2 = (!!ex.has_more || upBars.length >= DB_LIMIT)
-        && c.page < DB_MAX_BATCH && isFinite(ns2) && ns2 > c.since;
-      if (more2) c.since = ns2;
-      else {
-        if ((ex.has_more || upBars.length >= DB_LIMIT) && c.page >= DB_MAX_BATCH)
-          dbWarn(lb + ' 达到单组合 30 批上限，剩余留待下次');
-        nextCombo();
-      }
-      advance();
+      upPage();
     }
 
     setTimeout(step, 0);
@@ -1473,8 +1474,10 @@
       dbInfo(errMsg || '同步失败', 'err');
     } else {
       stat = stat || { down: 0, up: 0, net: 0 };
-      var msg = '同步完成 · 下拉 ' + stat.down + ' 根 · 上推 ' + stat.up + ' 根'
-        + ' · 净新增 ' + stat.net + ' 根'
+      var idx = (stat.idxDown !== undefined)
+        ? ' · 索引差异：下拉 ' + (stat.idxDown || 0) + ' / 上推 ' + (stat.idxUp || 0) + ' 根' : '';
+      var msg = '同步完成（索引对比）· 下拉 ' + stat.down + ' 根 · 上推 ' + stat.up + ' 根'
+        + ' · 净新增 ' + stat.net + ' 根' + idx
         + (S.db.warns.length ? ' · 跳过 ' + S.db.warns.length + ' 批（失败已忽略）' : '');
       progSet('#dbProgWrap', 100, msg, 'done');
       var tail = S.db.warns.length
@@ -1607,6 +1610,118 @@
   function initDb() {
     var el = $('#dbServerBase');
     if (el) el.value = S.db.base;
+    // 同步方向开关持久化
+    try {
+      var d = localStorage.getItem('ff_sync_down');
+      if (d !== null && $('#syncDownOn')) $('#syncDownOn').checked = (d === '1');
+      var u = localStorage.getItem('ff_sync_up');
+      if (u !== null && $('#syncUpOn')) $('#syncUpOn').checked = (u === '1');
+      ['#syncDownOn', '#syncUpOn'].forEach(function (sel) {
+        var n = $(sel); if (n) n.addEventListener('change', saveSyncToggles);
+      });
+    } catch (e) {}
+  }
+  function saveSyncToggles() {
+    try {
+      localStorage.setItem('ff_sync_down', $('#syncDownOn') && $('#syncDownOn').checked ? '1' : '0');
+      localStorage.setItem('ff_sync_up', $('#syncUpOn') && $('#syncUpOn').checked ? '1' : '0');
+    } catch (e) {}
+  }
+
+  // ---------------- v3.0 登录 / 用户管理 ----------------
+
+  function showLogin(err) {
+    var ov = $('#loginOverlay'); if (ov) ov.hidden = false;
+    if (err) { var e = $('#loginErr'); if (e) { e.textContent = err; e.hidden = false; } }
+  }
+  function hideLogin() {
+    var ov = $('#loginOverlay'); if (ov) ov.hidden = true;
+    var e = $('#loginErr'); if (e) e.hidden = true;
+  }
+  function renderAuthBadge() {
+    var b = $('#userBadge'), out = $('#btnLogout');
+    if (b) { b.textContent = S.auth.user + (S.auth.admin ? ' · 管理员' : ''); b.hidden = !S.auth.user; }
+    if (out) out.hidden = !S.auth.user;
+    var p = $('#userManagePanel'); if (p) p.hidden = !S.auth.admin;
+  }
+  function doLogin() {
+    if (!N || typeof N.login !== 'function') { showLogin('当前环境不支持登录'); return; }
+    var u = ($('#loginUser') && $('#loginUser').value || '').trim();
+    var p = ($('#loginPass') && $('#loginPass').value) || '';
+    var e = $('#loginErr'); if (e) e.hidden = true;
+    if (!u || !p) { showLogin('请输入账号和密码'); return; }
+    var btn = $('#btnLogin'); if (btn) btn.disabled = true;
+    try {
+      var r = JSON.parse(N.login(u, p));
+      if (!r.ok) { showLogin(r.error || '登录失败'); return; }
+      S.auth.ready = true; S.auth.user = r.username; S.auth.admin = !!r.is_admin;
+      hideLogin(); renderAuthBadge(); toast('欢迎，' + S.auth.user);
+      afterAuth();
+    } catch (err) {
+      showLogin('登录失败：' + ((err && err.message) || err));
+    } finally { if (btn) btn.disabled = false; }
+  }
+  function doLogout() {
+    if (N && typeof N.logout === 'function') N.logout();
+    S.auth.ready = false; S.auth.user = ''; S.auth.admin = false;
+    renderAuthBadge(); showLogin(); toast('已退出登录');
+  }
+  function loadUserList() {
+    var box = $('#userList'); if (!box || !N || typeof N.listUsers !== 'function') return;
+    try {
+      var r = JSON.parse(N.listUsers());
+      if (!r.ok) { box.textContent = r.error || '读取失败'; return; }
+      box.textContent = '';
+      (r.users || []).forEach(function (u) {
+        var d = document.createElement('div');
+        d.className = 'about-row';
+        d.textContent = u.username + (u.is_admin ? '（管理员）' : '')
+          + ' · ' + new Date(u.created_at).toLocaleString('zh-CN');
+        box.appendChild(d);
+      });
+    } catch (e) { box.textContent = '读取失败：' + (e.message || e); }
+  }
+  function doAddUser() {
+    if (!N || typeof N.addUser !== 'function') return;
+    var u = ($('#newUser') && $('#newUser').value || '').trim();
+    var p = ($('#newPass') && $('#newPass').value) || '';
+    try {
+      var r = JSON.parse(N.addUser(u, p));
+      if (r.ok) { toast('已新增用户 ' + u); $('#newUser').value = ''; $('#newPass').value = ''; loadUserList(); }
+      else toast('新增失败：' + (r.error || '未知错误'), 'err');
+    } catch (e) { toast('新增失败：' + (e.message || e), 'err'); }
+  }
+  function loadServerAuthInfo() {
+    var box = $('#serverAuthInfo'); if (!box || !N || typeof N.serverAuthInfo !== 'function') return;
+    try {
+      var r = JSON.parse(N.serverAuthInfo());
+      box.textContent = '服务端账号：' + (r.user || 'admin') + (r.has_pass ? '（密码已配置）' : '（默认密码）');
+      var ui = $('#serverAuthUser'); if (ui && !ui.value) ui.value = r.user || 'admin';
+    } catch (e) {}
+  }
+  function saveServerAuth() {
+    if (!N || typeof N.setServerAuth !== 'function') return;
+    var u = ($('#serverAuthUser') && $('#serverAuthUser').value || '').trim();
+    var p = ($('#serverAuthPass') && $('#serverAuthPass').value) || '';
+    try {
+      var r = JSON.parse(N.setServerAuth(u, p));
+      if (r.ok) { toast('服务端鉴权已保存'); $('#serverAuthPass').value = ''; loadServerAuthInfo(); }
+      else toast('保存失败：' + (r.error || '未知错误'), 'err');
+    } catch (e) { toast('保存失败：' + (e.message || e), 'err'); }
+  }
+  function bindAuthUI() {
+    var bl = $('#btnLogin'); if (bl) bl.addEventListener('click', doLogin);
+    var lp = $('#loginPass'); if (lp) lp.addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
+    var lo = $('#btnLogout'); if (lo) lo.addEventListener('click', doLogout);
+    var ba = $('#btnAddUser'); if (ba) ba.addEventListener('click', doAddUser);
+    var sa = $('#btnSaveServerAuth'); if (sa) sa.addEventListener('click', saveServerAuth);
+  }
+  function afterAuth() {
+    loadSettings();
+    renderDbDiag();
+    pull(true);
+    if (S.auth.admin) loadUserList();
+    loadServerAuthInfo();
   }
 
   // ---------------- 设置 ----------------
@@ -2476,11 +2591,28 @@
   bind();
   initServer();   // 先恢复服务端开关，再让首次 pull 用正确的模式取数
   initDb();       // 恢复数据库同步地址输入框
-  pull(true);
-  loadSettings();
-  renderDbDiag(); // 启动时渲染本地库诊断区
+  bindAuthUI();
+
+  // v3.0 登录门：先校验本地会话，未登录只显示登录页、不拉数据
+  (function gate() {
+    if (!N || typeof N.authSession !== 'function') {  // 浏览器预览（无 Native）：演示模式直入
+      S.auth.ready = true;
+      afterAuth();
+    } else {
+      try {
+        var s = JSON.parse(N.authSession());
+        if (s && s.logged_in) {
+          S.auth.ready = true; S.auth.user = s.username || ''; S.auth.admin = !!s.is_admin;
+          hideLogin(); renderAuthBadge(); afterAuth();
+        } else {
+          showLogin();
+        }
+      } catch (e) { showLogin(); }
+    }
+  })();
+
   setInterval(function () {
-    if (S.tab === 'market' || S.tab === 'forecast') pull();
+    if (S.auth.ready && (S.tab === 'market' || S.tab === 'forecast')) pull();
   }, 5000);
 
   // 支持 ?tab=forecast|history|settings 直达（便于调试与分享定位）

@@ -10,6 +10,7 @@ import android.util.Log;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
@@ -232,6 +233,64 @@ public class Cfg {
 
     public void setLastSync(long ms) {
         sp.edit().putLong("last_sync", ms).apply();
+    }
+
+    /** 登录 token 的 HMAC 密钥：用 AndroidKeyStore 派生（seal 固定串再解出），
+     *  同一次安装内稳定；Map 到 32 字节。绝不明文落盘。 */
+    public static byte[] authSecret() {
+        try {
+            String sealed = seal("ff-auth-secret-v3");
+            if (sealed == null) return null;
+            String plain = unseal(sealed);
+            byte[] d = MessageDigest.getInstance("SHA-256")
+                    .digest(plain.getBytes(StandardCharsets.UTF_8));
+            return d;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ---------- 登录会话（本地 token，26h） ----------
+
+    public String authToken() {
+        return unseal(sp.getString("auth_token", ""));
+    }
+
+    public void setAuthToken(String token) {
+        String sealed = seal(safe(token));
+        if (sealed == null && token != null && !token.isEmpty()) {
+            throw new IllegalStateException("登录令牌加密失败");
+        }
+        sp.edit().putString("auth_token", sealed == null ? "" : sealed).apply();
+    }
+
+    /** 服务端同步鉴权：serverGet/serverPost 附加的 Bearer token（来自服务端 /api/login）。 */
+    public String serverToken() {
+        return sp.getString("server_token", "");
+    }
+
+    public void setServerToken(String token) {
+        sp.edit().putString("server_token", safe(token)).apply();
+    }
+
+    public String serverUser() {
+        return sp.getString("server_user", "admin");
+    }
+
+    public void setServerUser(String v) {
+        sp.edit().putString("server_user", safe(v)).apply();
+    }
+
+    public String serverPass() {
+        return unseal(sp.getString("server_pass", ""));
+    }
+
+    public void setServerPass(String v) {
+        String sealed = seal(safe(v));
+        if (sealed == null && v != null && !v.isEmpty()) {
+            throw new IllegalStateException("服务端密码加密失败");
+        }
+        sp.edit().putString("server_pass", sealed == null ? "" : sealed).apply();
     }
 
     private static String safe(String v) {

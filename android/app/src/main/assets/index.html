@@ -24,9 +24,11 @@
     <div class="brand">
       <span class="brand-dot"></span>
       <b>学记期货</b>
-      <i id="brandVer">v2</i>
+      <i id="brandVer">v3.0</i>
     </div>
     <div class="hdr-right">
+      <span id="userBadge" class="user-badge" hidden></span>
+      <button id="btnLogout" class="mini-btn" hidden>退出</button>
       <span id="live" class="live"><span class="live-dot"></span>初始化</span>
       <button id="btnRefresh" class="icon-btn" aria-label="刷新数据">
         <svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 5V1L7 6l5 5V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z" fill="currentColor"/></svg>
@@ -161,6 +163,31 @@
         <div class="upd-info" id="updInfo"></div>
       </div>
 
+      <div class="panel" id="userManagePanel" hidden>
+        <div class="panel-title">用户管理（管理员）</div>
+        <div class="field-label">新账号</div>
+        <input id="newUser" class="input" placeholder="用户名" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <div class="field-label">新密码（至少 6 位）</div>
+        <input id="newPass" class="input" type="password" placeholder="密码" autocomplete="new-password">
+        <div class="row-btns">
+          <button class="btn" id="btnAddUser">新增用户</button>
+        </div>
+        <div class="server-state" id="userList">加载中…</div>
+        <div class="hint">仅内置 admin 可见；新增用户均为普通用户，不能管理账号。不提供注册。密码以 PBKDF2 加盐哈希存本机 SQLite。</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">服务端同步鉴权</div>
+        <div class="field-label">服务端账号（用于 /api/login，默认 admin）</div>
+        <input id="serverAuthUser" class="input" placeholder="admin" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <div class="field-label">服务端密码（默认 admin@123456）</div>
+        <input id="serverAuthPass" class="input" type="password" placeholder="留空表示不修改" autocomplete="new-password">
+        <div class="row-btns">
+          <button class="btn" id="btnSaveServerAuth">保存鉴权</button>
+        </div>
+        <div class="server-state" id="serverAuthInfo">未配置（使用默认 admin / admin@123456）</div>
+      </div>
+
       <div class="panel">
         <div class="panel-title">服务端对照</div>
         <div class="field-label">服务端地址（WSL 本机 FastAPI）</div>
@@ -177,6 +204,8 @@
         <div class="panel-title">数据库同步（手机 ↔ 服务端）</div>
         <div class="field-label">服务端地址（电脑局域网 / WSL 后端）</div>
         <input id="dbServerBase" class="input" value="http://127.0.0.1:8000" placeholder="http://127.0.0.1:8000" autocapitalize="off" spellcheck="false" autocomplete="off">
+        <label class="chk"><input type="checkbox" id="syncDownOn" checked><span>下拉更新（服务器 → 手机）：先对比索引，只补缺失 bar</span></label>
+        <label class="chk"><input type="checkbox" id="syncUpOn" checked><span>上推更新（手机 → 服务器）：先对比索引，只传多余 bar</span></label>
         <div class="row-btns">
           <button class="btn" id="btnDbSync">与服务端同步</button>
           <button class="btn ghost" id="btnDbTest">测试连接</button>
@@ -196,7 +225,9 @@
           手机需填 <b>http://&lt;电脑局域网IP&gt;:8000</b>（127.0.0.1 只指向手机自己，连不到电脑）；
           WSL 服务端须以 <b>0.0.0.0</b> 启动并配置 <b>Windows 端口转发</b>（netsh interface portproxy），
           手机与电脑需在同一局域网。地址保存在本机；「测试连接」只配置地址，<b>不会开启服务端对照</b>。
-          同步是<b>双向增量</b>：下拉把服务端历史补到本地、上推把本地周期线回传服务端，
+          同步采用<b>索引对比</b>：先比对两端 ts 索引，只传差异 bar（不全量翻页）；
+          「下拉更新」=服务器→手机补缺，「上推更新」=手机→服务器回传，可分别关闭。
+          服务端已启用登录鉴权，同步账号在上方「服务端同步鉴权」配置（默认 admin / admin@123456）。
           单批失败自动跳过，<b>不影响本地离线使用</b>。
           「重建本地数据库」会清空本地 K 线并从预置库重新导入（ticks / 预测记录保留），需二次确认。
         </div>
@@ -252,6 +283,23 @@
       <span>设置</span>
     </button>
   </nav>
+
+  <div id="loginOverlay" class="login-overlay">
+    <div class="login-card">
+      <div class="login-logo"><svg viewBox="0 0 24 24"><path d="M3 17l5-6 4 4 5-8 4 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+      <h1>学记期货</h1>
+      <p class="muted sm">请输入账号密码 · 会话有效期 26 小时</p>
+      <div class="field-label">账号</div>
+      <input id="loginUser" class="input" placeholder="用户名" autocomplete="username" autocapitalize="off" spellcheck="false">
+      <div class="field-label">密码</div>
+      <input id="loginPass" class="input" type="password" placeholder="密码" autocomplete="current-password">
+      <div id="loginErr" class="login-err" hidden></div>
+      <div class="row-btns">
+        <button class="btn" id="btnLogin">登 录</button>
+      </div>
+      <p class="muted sm login-tip">内置账号 admin / 密码 admin@123456</p>
+    </div>
+  </div>
 
   <div class="toast" id="toast"></div>
 </div>

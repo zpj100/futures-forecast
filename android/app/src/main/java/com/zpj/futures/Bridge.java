@@ -32,6 +32,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -683,6 +684,147 @@ public class Bridge {
         return sb.toString();
     }
 
+    // ------------------------- v3.0 登录鉴权 / 用户管理 -------------------------
+
+    /** 首次启动写入内置 admin（不改用户改过的密码）。 */
+    private void ensureAdmin() {
+        if (!store.hasUser(Store.ADMIN_USER)) {
+            String[] hp = AuthHelper.hashPwd(Store.ADMIN_PASS);
+            store.addUser(Store.ADMIN_USER, hp[0], hp[1], true);
+        }
+    }
+
+    /** 本地登录：校验本地 SQLite users 表，成功签发 26h token 并持久化会话。 */
+    @JavascriptInterface
+    public String login(String username, String password) {
+        try {
+            ensureAdmin();
+            String u = username == null ? "" : username.trim();
+            String[] row = store.user(u);
+            if (row == null || !AuthHelper.verifyPwd(password, row[0], row[1])) {
+                return new JSONObject().put("ok", false).put("error", "账号或密码错误").toString();
+            }
+            boolean admin = "1".equals(row[2]);
+            String token = AuthHelper.issue(u, admin);
+            cfg.setAuthToken(token);
+            return new JSONObject().put("ok", true).put("username", u)
+                    .put("is_admin", admin).put("expires_in", 26 * 3600).toString();
+        } catch (Exception e) {
+            return errJson(Cfg.redact(brief(e)));
+        }
+    }
+
+    /** 当前会话：{logged_in,username,is_admin}；token 失效自动清空。 */
+    @JavascriptInterface
+    public String authSession() {
+        JSONObject o = new JSONObject();
+        try {
+            JSONObject p = AuthHelper.verify(cfg.authToken());
+            if (p == null) {
+                if (!cfg.authToken().isEmpty()) cfg.setAuthToken("");
+                o.put("logged_in", false);
+            } else {
+                o.put("logged_in", true);
+                o.put("username", p.optString("u", ""));
+                o.put("is_admin", p.optInt("a", 0) != 0);
+            }
+        } catch (Exception e) {
+            try { o.put("logged_in", false); } catch (Exception ignored) {}
+        }
+        return o.toString();
+    }
+
+    @JavascriptInterface
+    public void logout() {
+        cfg.setAuthToken("");
+    }
+
+    /** token 校验：JS 在每次同步前调用，false 表示需重新登录。 */
+    @JavascriptInterface
+    public boolean authValid() {
+        return AuthHelper.verify(cfg.authToken()) != null;
+    }
+
+    /** 管理员-protected：列出本地用户。 */
+    @JavascriptInterface
+    public String listUsers() {
+        JSONObject p = AuthHelper.verify(cfg.authToken());
+        if (p == null || p.optInt("a", 0) != 1) return errJson("仅管理员可执行");
+        JSONObject o = new JSONObject();
+        try {
+            o.put("ok", true);
+            o.put("users", store.listUsers());
+        } catch (Exception e) {
+            return errJson(Cfg.redact(brief(e)));
+        }
+        return o.toString();
+    }
+
+    /** 管理员-protected：新增本地普通用户（不能造 admin，无注册入口）。 */
+    @JavascriptInterface
+    public String addUser(String username, String password) {
+        JSONObject p = AuthHelper.verify(cfg.authToken());
+        if (p == null || p.optInt("a", 0) != 1) return errJson("仅管理员可执行");
+        try {
+            String u = username == null ? "" : username.trim();
+            String pw = password == null ? "" : password;
+            if (u.isEmpty() || pw.length() < 6) {
+                return new JSONObject().put("ok", false).put("error", "账号非空、密码至少6位").toString();
+            }
+            String[] hp = AuthHelper.hashPwd(pw);
+            boolean ok = store.addUser(u, hp[0], hp[1], false);
+            return new JSONObject().put("ok", ok)
+                    .put("error", ok ? "" : "账号已存在").toString();
+        } catch (Exception e) {
+            return errJson(Cfg.redact(brief(e)));
+        }
+    }
+
+    /** 本地索引：返回该 (code,period) 的 ts 升序数组（毫秒），供索引对比同步。 */
+    @JavascriptInterface
+    public String localIndex(String code, String period) {
+        if (!codeAllowed(code) || !periodAllowed(period)) return errJson("非法的品种或周期");
+        try {
+            Set<Long> ts = store.klineTsSet(code, period, 0L);
+            List<Long> sorted = new ArrayList<>(ts);
+            java.util.Collections.sort(sorted);
+            JSONArray arr = new JSONArray();
+            for (Long t : sorted) arr.put(t.longValue());
+            JSONObject o = new JSONObject();
+            o.put("code", code); o.put("period", period); o.put("ts", arr);
+            return o.toString();
+        } catch (Exception e) {
+            return errJson(Cfg.redact(brief(e)));
+        }
+    }
+
+    /** 按 ts 列表从本地取 bar（上推差异用），单次≤300。 */
+    @JavascriptInterface
+    public String localBarsByTs(String code, String period, String tsJson) {
+        if (!codeAllowed(code) || !periodAllowed(period)) return errJson("非法的品种或周期");
+        try {
+            JSONArray in = new JSONArray(tsJson == null ? "[]" : tsJson);
+            java.util.Set<Long> want = new java.util.HashSet<>();
+            for (int i = 0; i < in.length(); i++) want.add(in.optLong(i));
+            List<Bar> all = store.klinesSince(code, period, 0L, 5000);
+            JSONArray bars = new JSONArray();
+            for (Bar b : all) {
+                if (want.contains(b.ts)) {
+                    JSONObject ob = new JSONObject();
+                    ob.put("ts", b.ts); ob.put("o", fin(b.o)); ob.put("h", fin(b.h));
+                    ob.put("l", fin(b.l)); ob.put("c", fin(b.c)); ob.put("v", fin(b.v));
+                    bars.put(ob);
+                    if (bars.length() >= 300) break;
+                }
+            }
+            JSONObject o = new JSONObject();
+            o.put("code", code); o.put("period", period); o.put("bars", bars);
+            return o.toString();
+        } catch (Exception e) {
+            return errJson(Cfg.redact(brief(e)));
+        }
+    }
+
     // ---------------- 服务端对照开关 ----------------
 
     /**
@@ -707,6 +849,32 @@ public class Bridge {
             throw new IllegalArgumentException("服务端地址不能为空");
         }
         sp.edit().putBoolean("server_on", on).apply();
+    }
+
+    /** 配置服务端同步鉴权账号（用于 /api/login）；密码用 AndroidKeyStore 加密落盘。 */
+    @JavascriptInterface
+    public String setServerAuth(String user, String pass) {
+        try {
+            String u = user == null ? "" : user.trim();
+            if (u.isEmpty()) return errJson("账号不能为空");
+            cfg.setServerUser(u);
+            cfg.setServerPass(pass == null ? "" : pass);
+            cfg.setServerToken("");   // 账号变更 → 旧 token 失效，下次请求重登
+            return new JSONObject().put("ok", true).toString();
+        } catch (Exception e) {
+            return errJson(Cfg.redact(brief(e)));
+        }
+    }
+
+    /** 供设置页回显：服务端同步账号（密码不回显）。 */
+    @JavascriptInterface
+    public String serverAuthInfo() {
+        try {
+            return new JSONObject().put("user", cfg.serverUser())
+                    .put("has_pass", !cfg.serverPass().isEmpty()).toString();
+        } catch (Exception e) {
+            return errJson(Cfg.redact(brief(e)));
+        }
     }
 
     /**
@@ -788,9 +956,63 @@ public class Bridge {
         return doServer(base, path, "POST", body == null ? "" : body, 9500, 9500);
     }
 
-    /** GET / POST 共用的连接配置与脱敏逻辑（v2.6.0）：POST 写 application/json 请求体。 */
+    /**
+     * 确保持有服务端 token：缺失时用配置的服务端账号（默认 admin/admin@123456）
+     * 调 /api/login 获取，写入 cfg。失败返回 false（请求仍会发，但会收到 401）。
+     * serverToken 由服务端签发（26h），本机只存字符串、不存密码明文。
+     */
+    private boolean ensureServerToken(String base) {
+        String tok = cfg.serverToken();
+        if (tok != null && !tok.isEmpty()) return true;
+        HttpURLConnection c = null;
+        try {
+            JSONObject body = new JSONObject();
+            body.put("username", cfg.serverUser());
+            body.put("password", cfg.serverPass().isEmpty() ? "admin@123456" : cfg.serverPass());
+            c = (HttpURLConnection) new URL(base + "/api/login").openConnection();
+            c.setConnectTimeout(4500);
+            c.setReadTimeout(4500);
+            c.setInstanceFollowRedirects(false);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            byte[] out = body.toString().getBytes(StandardCharsets.UTF_8);
+            c.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            c.setFixedLengthStreamingMode(out.length);
+            try (OutputStream os = c.getOutputStream()) { os.write(out); }
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String resp = drain(in);
+            if (code >= 400) return false;
+            JSONObject r = new JSONObject(resp);
+            String t = r.optString("token", "");
+            if (t.isEmpty()) return false;
+            cfg.setServerToken(t);
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    /** GET / POST 共用的连接配置与脱敏逻辑（v2.6.0）：POST 写 application/json 请求体。
+     *  v3.0：自动附带 Bearer token；若 401 则强制重新登录并重试一次。 */
     private String doServer(String base, String path, String method,
                             String body, int connectTimeout, int readTimeout) {
+        ensureServerToken(base);
+        String resp = doServerOnce(base, path, method, body, connectTimeout, readTimeout, true);
+        if (resp != null && resp.startsWith("{\"error\":\"HTTP 401")) {
+            cfg.setServerToken("");
+            if (ensureServerToken(base)) {
+                return doServerOnce(base, path, method, body, connectTimeout, readTimeout, true);
+            }
+        }
+        return resp;
+    }
+
+    private String doServerOnce(String base, String path, String method,
+                                String body, int connectTimeout, int readTimeout,
+                                boolean attachToken) {
         HttpURLConnection c = null;
         try {
             c = (HttpURLConnection) new URL(base + path).openConnection();
@@ -799,6 +1021,12 @@ public class Bridge {
             c.setInstanceFollowRedirects(false);
             c.setRequestMethod(method);
             c.setRequestProperty("Accept", "application/json, */*");
+            if (attachToken) {
+                String tok = cfg.serverToken();
+                if (tok != null && !tok.isEmpty()) {
+                    c.setRequestProperty("Authorization", "Bearer " + tok);
+                }
+            }
             if ("POST".equals(method)) {
                 byte[] out = body.getBytes(StandardCharsets.UTF_8);
                 c.setDoOutput(true);
