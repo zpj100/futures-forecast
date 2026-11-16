@@ -17,7 +17,25 @@ const state = {
   hover: null,
   refreshMs: 15000,
   theme: 'dark',
+  token: '',
+  user: '',
+  isAdmin: false,
+  authReady: false,
 };
+
+const TOKEN_KEY = 'ff_web_token';
+function loadToken() {
+  try { state.token = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { state.token = ''; }
+}
+function saveToken(t) {
+  state.token = t || '';
+  try { if (t) localStorage.setItem(TOKEN_KEY, t); else localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+}
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (state.token) h['Authorization'] = 'Bearer ' + state.token;
+  return h;
+}
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, text) => {
@@ -63,7 +81,10 @@ function toast(msg, kind) {
 
 /* ------------------------------------------------------------------ fetch */
 async function getJSON(url, opts) {
-  const r = await fetch(API + url, Object.assign({ cache: 'no-store' }, opts || {}));
+  const o = Object.assign({ cache: 'no-store' }, opts || {});
+  o.headers = authHeaders(o.headers);
+  const r = await fetch(API + url, o);
+  if (r.status === 401) { onAuthExpired(); throw new Error('未登录或登录已过期'); }
   if (!r.ok) throw new Error(url + ' ' + r.status);
   return r.json();
 }
@@ -619,7 +640,8 @@ function renderDataMeta() {
 let ws;
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  const tok = state.token ? ('?token=' + encodeURIComponent(state.token)) : '';
+  ws = new WebSocket(`${proto}://${location.host}/ws${tok}`);
   ws.onopen = () => { $('#connDot').className = 'dot live'; $('#connText').textContent = '实时连接'; };
   ws.onclose = () => {
     $('#connDot').className = 'dot offline'; $('#connText').textContent = '已断开，重连中…';
@@ -815,7 +837,128 @@ function restartPoll() {
   }, state.refreshMs);
 }
 
+/* ------------------------------------------------------------------- auth */
+function showLogin(err) {
+  const ov = $('#loginOverlay');
+  if (ov) ov.hidden = false;
+  if (err) {
+    const e = $('#loginErr');
+    if (e) { e.textContent = err; e.hidden = false; }
+  }
+}
+function hideLogin() {
+  const ov = $('#loginOverlay');
+  if (ov) ov.hidden = true;
+  const e = $('#loginErr');
+  if (e) e.hidden = true;
+}
+function onAuthExpired() {
+  if (!state.authReady) return;   // 登录流程自身返回 401 时由 doLogin 处理
+  saveToken('');
+  state.user = ''; state.isAdmin = false; state.authReady = false;
+  showLogin('登录已过期，请重新登录');
+}
+function renderUserBadge() {
+  const badge = $('#userBadge'), out = $('#btnLogout');
+  if (badge) { badge.textContent = state.user + (state.isAdmin ? ' · 管理员' : ''); badge.hidden = !state.user; }
+  if (out) out.hidden = !state.user;
+  const panel = $('#userManagePanel');
+  if (panel) panel.hidden = !state.isAdmin;
+}
+async function doLogin() {
+  const u = ($('#loginUser')?.value || '').trim();
+  const p = $('#loginPass')?.value || '';
+  const e = $('#loginErr');
+  if (e) e.hidden = true;
+  if (!u || !p) { showLogin('请输入账号和密码'); return; }
+  const btn = $('#btnLogin');
+  if (btn) btn.disabled = true;
+  try {
+    // 登录接口公开，走原生 fetch（不注入旧 token）
+    const r = await fetch(API + '/api/login', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: u, password: p }), cache: 'no-store',
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.token) { showLogin(d.error || '登录失败：' + r.status); return; }
+    saveToken(d.token);
+    state.user = d.username; state.isAdmin = !!d.is_admin;
+    state.authReady = true;
+    hideLogin();
+    renderUserBadge();
+    toast('欢迎，' + state.user);
+    await enterApp();
+  } catch (err) {
+    showLogin('登录失败：' + (err.message || '网络错误'));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+function doLogout() {
+  saveToken('');
+  state.user = ''; state.isAdmin = false; state.authReady = false;
+  renderUserBadge();
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  showLogin();
+  toast('已退出登录');
+}
+
+/* --------------------------------------------------------- user manage */
+async function loadUsers() {
+  const box = $('#userList');
+  if (!box) return;
+  try {
+    const d = await getJSON('/api/users');
+    box.textContent = '';
+    for (const u of (d.users || [])) {
+      const row = el('div', 'about-row');
+      row.append(el('span', '', u.username + (u.is_admin ? '（管理员）' : '')),
+                 el('b', '', new Date(u.created_at).toLocaleString('zh-CN')));
+      box.append(row);
+    }
+  } catch (e) { box.textContent = '加载失败：' + e.message; }
+}
+async function addUser() {
+  const u = ($('#newUser')?.value || '').trim();
+  const p = $('#newPass')?.value || '';
+  if (!u || !p) { toast('请填写账号和密码', 'err'); return; }
+  try {
+    const d = await postJSON('/api/users/add', { username: u, password: p });
+    if (d.ok) { toast('已新增用户 ' + u); $('#newUser').value = ''; $('#newPass').value = ''; await loadUsers(); }
+    else toast('新增失败：' + (d.error || '未知错误'), 'err');
+  } catch (e) { toast('新增失败：' + e.message, 'err'); }
+}
+function bindAuthUI() {
+  const bl = $('#btnLogin');
+  if (bl) bl.addEventListener('click', doLogin);
+  const up = $('#loginPass');
+  if (up) up.addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
+  const lo = $('#btnLogout');
+  if (lo) lo.addEventListener('click', doLogout);
+  const ba = $('#btnAddUser');
+  if (ba) ba.addEventListener('click', addUser);
+}
+
 /* ------------------------------------------------------------------- boot */
+async function enterApp() {
+  loadToken();
+  applyTheme(state.theme);
+  applyRefresh(state.refreshMs);
+  tickClock();
+  try {
+    const me = await getJSON('/api/auth/me');
+    state.user = me.username; state.isAdmin = !!me.is_admin;
+  } catch (e) {}
+  renderUserBadge();
+  if (state.isAdmin) loadUsers().catch(() => {});
+  try {
+    await loadProducts();
+    await Promise.all([ loadForecast(), loadKline(state.activeCode, state.activePeriod) ]);
+  } catch (e) { console.error(e); }
+  connectWS();
+  restartPoll();
+}
+
 async function boot() {
   try { state.theme = localStorage.getItem('ff_web_theme') || 'dark'; } catch (e) {}
   try { state.refreshMs = Number(localStorage.getItem('ff_web_refresh')) || 15000; } catch (e) {}
@@ -825,16 +968,20 @@ async function boot() {
   tickClock();
   setInterval(tickClock, 1000);
   setInterval(fcCountdownTick, 1000);
+  setInterval(() => { if (state.authReady) loadProducts().catch(() => {}); }, 30000);
+  bindAuthUI();
+
+  loadToken();
+  if (!state.token) { showLogin(); return; }
+  // 校验已存 token：用原生 fetch，避免 401 触发 onAuthExpired 递归
   try {
-    await loadProducts();
-    await Promise.all([
-      loadForecast(),
-      loadKline(state.activeCode, state.activePeriod),
-    ]);
-  } catch (e) { console.error(e); }
-  connectWS();
-  restartPoll();
-  setInterval(() => { loadProducts().catch(() => {}); }, 30000);
+    const r = await fetch(API + '/api/auth/me', { headers: authHeaders(), cache: 'no-store' });
+    if (!r.ok) { saveToken(''); showLogin(); return; }
+    const me = await r.json();
+    state.user = me.username; state.isAdmin = !!me.is_admin; state.authReady = true;
+    hideLogin(); renderUserBadge();
+    await enterApp();
+  } catch (e) { showLogin('网络错误，无法验证登录状态'); }
 }
 
 boot();

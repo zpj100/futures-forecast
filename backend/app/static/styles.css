@@ -371,3 +371,31 @@ nav.tabs#topTabs button.on{
 ::-webkit-scrollbar-track{background:var(--bg-soft)}
 ::-webkit-scrollbar-thumb{background:#22304a;border-radius:5px;border:2px solid var(--bg-soft)}
 ::-webkit-scrollbar-thumb:hover{background:#2d4064}
+
+/* ---------------------------------------------------------- 登录 / 用户 */
+.user-badge{
+  padding:3px 9px;border:1px solid var(--line);border-radius:20px;
+  background:var(--accent-soft);color:var(--fg);font-size:11.5px;
+}
+.btn.sm{padding:4px 10px;font-size:11.5px}
+.login-overlay{
+  position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;
+  background:radial-gradient(700px 400px at 50% 10%,#0d1a2e 0%,transparent 60%),var(--bg);
+  padding:20px;
+}
+.login-overlay[hidden]{display:none}
+.login-card{
+  width:100%;max-width:360px;background:var(--panel);border:1px solid var(--line);
+  border-radius:18px;box-shadow:var(--shadow);padding:26px 22px 22px;text-align:center;
+}
+.login-logo{width:44px;height:44px;margin:0 auto 8px;color:var(--accent)}
+.login-logo svg{width:100%;height:100%}
+.login-card h1{font-size:19px;margin:0 0 4px;font-weight:650;letter-spacing:.3px}
+.login-card .field{padding:12px 0 0;text-align:left}
+.login-err{
+  margin-top:12px;padding:8px 10px;border-radius:8px;background:rgba(246,70,93,.12);
+  border:1px solid rgba(246,70,93,.35);color:var(--up);font-size:12.5px;text-align:left;
+}
+.login-err[hidden]{display:none}
+.login-btn{width:100%;margin-top:16px;padding:10px;font-size:14.5px;letter-spacing:2px}
+.login-tip{margin:14px 0 0;font-size:11px}

@@ -14,12 +14,14 @@
         <path d="M3 17l5-6 4 4 5-8 4 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="brand-name">期货趋势预测</span>
-      <span id="brandVer" class="brand-ver">v2.8</span>
+      <span id="brandVer" class="brand-ver">v3.0</span>
     </div>
     <div class="status">
       <span id="connDot" class="dot offline"></span>
       <span id="connText">连接中…</span>
       <span id="clock" class="clock">--:--:--</span>
+      <span id="userBadge" class="user-badge" hidden></span>
+      <button id="btnLogout" class="btn ghost sm" hidden>退出</button>
     </div>
   </header>
 
@@ -152,12 +154,50 @@
         <div class="panel-head"><h2>本地数据覆盖</h2></div>
         <div class="data-grid" id="dataMeta"></div>
       </div>
+      <div class="panel" id="userManagePanel" hidden>
+        <div class="panel-head"><h2>用户管理</h2><span class="muted sm">仅管理员可用 · 不提供注册</span></div>
+        <div class="field">
+          <label class="field-label">新账号</label>
+          <input id="newUser" class="input" placeholder="用户名" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label class="field-label">新密码（至少 6 位）</label>
+          <input id="newPass" class="input" type="password" placeholder="密码" autocomplete="new-password" />
+        </div>
+        <div class="row">
+          <button id="btnAddUser" class="btn">新增用户</button>
+        </div>
+        <div id="userList" class="db-block">加载中…</div>
+        <p class="muted sm">新增用户均为普通用户，不能管理账号；内置 admin 密码仅在首次初始化写入。</p>
+      </div>
       <div class="panel about">
         <div class="about-row"><span>服务端版本</span><b id="aboutVer">—</b></div>
         <div class="about-row"><span>数据口径</span><b>自然时间桶起点（毫秒）</b></div>
       </div>
     </section>
   </main>
+
+  <!-- 登录遮罩：未登录时覆盖全站 -->
+  <div id="loginOverlay" class="login-overlay">
+    <div class="login-card">
+      <div class="login-logo">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17l5-6 4 4 5-8 4 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </div>
+      <h1>期货趋势预测</h1>
+      <p class="muted sm">请输入账号密码以继续 · 令牌有效期 26 小时</p>
+      <div class="field">
+        <label class="field-label">账号</label>
+        <input id="loginUser" class="input" placeholder="用户名" autocomplete="username" autocapitalize="off" spellcheck="false" />
+      </div>
+      <div class="field">
+        <label class="field-label">密码</label>
+        <input id="loginPass" class="input" type="password" placeholder="密码" autocomplete="current-password" />
+      </div>
+      <div id="loginErr" class="login-err" hidden></div>
+      <button id="btnLogin" class="btn login-btn">登 录</button>
+      <p class="muted sm login-tip">内置账号 admin / 密码 admin@123456</p>
+    </div>
+  </div>
 
   <div class="toast" id="toast"></div>
   <script src="/app.js"></script>
