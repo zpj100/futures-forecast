@@ -139,6 +139,53 @@ def _paginate(rows, since, limit):
     return bars, next_since, has_more
 
 
+@router.get("/api/db/index")
+async def db_index(code: str = Query("AL"),
+                   period: str = Query("1m"),
+                   since: int = Query(0)):
+    """返回该 (code,period) 服务端权威序列的 ts 索引（升序毫秒整数列表）。
+
+    手机端同步改为「先拉索引 → 本地比对 → 只传差异 bar」：本接口只回传 ts，
+    体积极小；手机据此算出缺失 ts（下拉）与多余 ts（上推），再按需拉取/上传。
+    since 毫秒只过滤（严格大于），不截断权威源，避免误判缺口。
+    """
+    if not _valid_code(code) or not _valid_period(period):
+        return JSONResponse({"error": "invalid code or period"}, status_code=400)
+    try:
+        rows = _export_rows(code, period)
+        since = max(0, int(since))
+        ts = sorted(r["ts"] for r in rows if r["ts"] > since)
+        return {"code": code, "period": period, "since": since,
+                "count": len(ts), "ts": ts, "note": _source_note(period)}
+    except Exception as e:  # noqa: BLE001
+        log.exception("db/index 失败")
+        return JSONResponse({"error": type(e).__name__}, status_code=500)
+
+
+@router.post("/api/db/bars")
+async def db_bars(payload: dict):
+    """按给定 ts 列表回传服务端权威 bar（索引比对后只取差异），单次≤300。"""
+    try:
+        code, period = payload.get("code"), payload.get("period")
+        if not _valid_code(code) or not _valid_period(period):
+            return JSONResponse({"error": "invalid code or period"}, status_code=400)
+        ts_in = payload.get("ts")
+        if not isinstance(ts_in, list) or len(ts_in) > 300:
+            return JSONResponse({"error": "ts must be a list <=300"}, status_code=400)
+        wanted = set()
+        for t in ts_in:
+            if isinstance(t, bool) or not isinstance(t, (int, float)):
+                return JSONResponse({"error": "invalid ts"}, status_code=400)
+            wanted.add(int(t))
+        rows = _export_rows(code, period)
+        bars = sorted((r for r in rows if r["ts"] in wanted),
+                      key=lambda r: r["ts"])
+        return {"code": code, "period": period, "bars": bars, "count": len(bars)}
+    except Exception as e:  # noqa: BLE001
+        log.exception("db/bars 失败")
+        return JSONResponse({"error": type(e).__name__}, status_code=500)
+
+
 @router.get("/api/db/status")
 async def db_status(request: Request):
     try:

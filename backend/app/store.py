@@ -126,6 +126,16 @@ def _init_schema(c: sqlite3.Connection) -> None:
             ON forecast_log(code, ts);
         CREATE INDEX IF NOT EXISTS idx_flog_code_h
             ON forecast_log(code, horizon, ts);
+
+        -- 登录账号表：密码只存 PBKDF2 加盐哈希，绝不存明文。
+        -- is_admin=1 才可在设置-用户管理新增用户；无注册接口。
+        CREATE TABLE IF NOT EXISTS users (
+            username  TEXT PRIMARY KEY,
+            salt      TEXT NOT NULL,
+            pwd_hash  TEXT NOT NULL,
+            is_admin  INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
         """
     )
     c.commit()
@@ -779,3 +789,45 @@ def db_status() -> dict:
     return {"periods": periods,
             "app_table": app_table,
             "snapshots": {"n": snaps}}
+
+
+# --------------------------------------------------------------------- users
+# 登录账号：密码只存 PBKDF2 加盐哈希（由 auth 模块生成），绝不存明文。
+def get_user(username: str) -> dict | None:
+    with _lock:
+        c = _connect()
+        r = c.execute(
+            "SELECT username,salt,pwd_hash,is_admin,created_at FROM users"
+            " WHERE username=?", (str(username),)).fetchone()
+    return dict(r) if r else None
+
+
+def add_user(username: str, salt: str, pwd_hash: str,
+             is_admin: bool = False) -> bool:
+    """新增用户；用户名已存在返回 False。"""
+    name = str(username).strip()
+    if not name:
+        return False
+    with _lock:
+        c = _connect()
+        try:
+            c.execute(
+                "INSERT INTO users(username,salt,pwd_hash,is_admin,created_at)"
+                " VALUES(?,?,?,?,?)",
+                (name, str(salt), str(pwd_hash), 1 if is_admin else 0,
+                 int(time.time() * 1000)),
+            )
+            c.commit()
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+
+def list_users() -> list[dict]:
+    with _lock:
+        c = _connect()
+        rows = c.execute(
+            "SELECT username,is_admin,created_at FROM users"
+            " ORDER BY is_admin DESC, username ASC").fetchall()
+    return [{"username": r[0], "is_admin": bool(r[1]),
+             "created_at": int(r[2])} for r in rows]

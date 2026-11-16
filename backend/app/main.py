@@ -9,11 +9,11 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import autofill, collector, llm, store
+from . import auth, autofill, collector, llm, store
 from . import db_sync
 from .config import (APP_HORIZONS, HORIZONS, MULTI_PERIODS, PRODUCTS,
                      PRODUCT_BY_CODE, STATIC_DIR)
@@ -36,6 +36,7 @@ _ws_connections = 0
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     store.init()
+    auth.seed_admin()   # 内置 admin/admin@123456（仅首次；不改用户改过的密码）
     # 启动自检补全：依据期货交易日历检测缺口并补齐窗口内缺失（不阻塞服务启动）
     try:
         await autofill.check_and_fill()
@@ -55,6 +56,76 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="铝期货趋势预测", version="1.0.0", lifespan=lifespan)
+
+
+# ---------------------------------------------------------------- 鉴权（全站）
+# 除 /api/login 与静态页面外，全部 /api/* 必须带有效 token（26h）。
+# 静态 index.html 不拦（否则无法加载登录页），由前端 JS 依据 token 决定是否跳登录。
+_PUBLIC_API = {"/api/login"}
+
+
+def _token_from_request(request: Request) -> str | None:
+    h = request.headers.get("authorization", "")
+    if h.lower().startswith("bearer "):
+        return h[7:].strip()
+    return request.query_params.get("token")
+
+
+@app.middleware("http")
+async def auth_guard(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in _PUBLIC_API:
+        user = auth.verify(_token_from_request(request))
+        if user is None:
+            return JSONResponse({"error": "未登录或登录已过期", "code": 401},
+                                status_code=401)
+        request.state.user = user
+        # admin-only 端点二次校验
+        if path in _ADMIN_API and not user.get("a"):
+            return JSONResponse({"error": "仅管理员可执行", "code": 403},
+                                status_code=403)
+    return await call_next(request)
+
+
+_ADMIN_API = {"/api/users", "/api/users/add"}
+
+
+@app.post("/api/login")
+async def api_login(payload: dict):
+    ok, data = auth.login(str(payload.get("username", "")),
+                          str(payload.get("password", "")))
+    return data if ok else JSONResponse(data, status_code=401)
+
+
+@app.get("/api/auth/me")
+async def auth_me(request: Request):
+    u = getattr(request.state, "user", None) or {}
+    return {"username": u.get("u"), "is_admin": bool(u.get("a")),
+            "expires": u.get("e")}
+
+
+@app.get("/api/users")
+async def users_list():
+    return {"users": store.list_users()}
+
+
+@app.post("/api/users/add")
+async def users_add(request: Request, payload: dict):
+    username = str(payload.get("username", "")).strip()
+    password = str(payload.get("password", ""))
+    if not username or not password:
+        return JSONResponse({"ok": False, "error": "账号和密码不能为空"},
+                            status_code=400)
+    if len(password) < 6:
+        return JSONResponse({"ok": False, "error": "密码至少 6 位"},
+                            status_code=400)
+    salt, digest = auth.hash_pwd(password)
+    # 新增用户一律非管理员：只有内置 admin 能加用户，且不能造出新的 admin
+    added = store.add_user(username, salt, digest, False)
+    if not added:
+        return JSONResponse({"ok": False, "error": "账号已存在"}, status_code=409)
+    return {"ok": True, "username": username}
+
 
 # 数据库双向同步接口（/api/db/*），独立分表 kline_app，不影响既有路由。
 app.include_router(db_sync.router)
@@ -619,6 +690,16 @@ def _origin_allowed(origin: str | None, host: str | None = None) -> bool:
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     global _ws_connections
+    # 鉴权：WebSocket 无法用 HTTP 中间件，单独校验 token（query 或 header）
+    tok = ws.query_params.get("token")
+    if not tok:
+        h = ws.headers.get("authorization", "")
+        if h.lower().startswith("bearer "):
+            tok = h[7:].strip()
+    if auth.verify(tok) is None:
+        log.warning("ws 拒绝未登录连接")
+        await ws.close(code=1008)
+        return
     origin = ws.headers.get("origin")
     req_host = ws.headers.get("host")
     if not _origin_allowed(origin, req_host):
