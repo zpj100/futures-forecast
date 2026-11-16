@@ -1,7 +1,7 @@
 {
-  "version": "2.9.1",
-  "versionCode": 291,
+  "version": "3.0.0",
+  "versionCode": 300,
   "url": "https://gitee.com/zpj100/futures-forecast/releases",
   "mirror": "https://gitee.com/zpj100/futures-forecast/releases",
-  "notes": "v2.9.1：修复手机端数据库同步「只补近 3 天、老数据全断点」的问题。1m+ 下行改为从服务端全量分页拉取（since=0 一路翻页，复用 /api/db/export），以服务端权威连续序列幂等覆盖本地，彻底消除老于 3 天的历史断点；内盘 AL/AO 原生 5m/15m/30m/60m 含数周~数月连续历史，1m 与外盘 AHD 受源站上限约 2.8 天。1s/30s 仍维持本机实时采集真源、tail-only。服务端 db_sync.py 同步修正过期注释。"
+  "notes": "v3.0.0：全站登录鉴权（本地 WSL / 服务器 / 手机 App 三端）。账号密码存各自本地 SQLite，PBKDF2 加盐哈希不存明文；内置 admin / admin@123456，仅 admin 可在设置-用户管理新增普通用户，无注册；token 有效期 26 小时。后端 /api/* 与 /ws 握手全部校验 token；Web 与手机端未登录跳登录页，401 自动重登。手机端另加服务端同步鉴权。数据库同步改为「索引对比 + 差异更新」：先取两端 ts 索引，只传差异 bar，并提供「下拉更新（服务器→手机）」「上推更新（手机→服务器）」两个独立开关；新增 /api/db/index 与 /api/db/bars。破坏性大版本，覆盖安装后需重新登录。"
 }
