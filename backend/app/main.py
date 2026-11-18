@@ -15,8 +15,9 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, autofill, collector, llm, store
 from . import db_sync
-from .config import (APP_HORIZONS, HORIZONS, MULTI_PERIODS, PRODUCTS,
-                     PRODUCT_BY_CODE, STATIC_DIR)
+from .config import (AGG_MULTI_PERIODS, ALL_PERIODS, APP_HORIZONS, HORIZONS,
+                     MULTI_PERIODS, NATIVE_STEPS, NEW_DERIVED_PERIODS,
+                     NEW_NATIVE_PERIODS, PRODUCTS, PRODUCT_BY_CODE, STATIC_DIR)
 from .datasource.http_util import close_client
 from .datasource.sina import _drop_future
 from .model.forecaster import forecast_one
@@ -186,7 +187,7 @@ def _aggregate_kline(base: list[dict], step: int) -> list[dict]:
 
 @app.get("/api/kline/{code}")
 async def kline(code: str,
-                period: str = Query("1m", pattern="^(1m|5m|15m|30m|60m|1d)$"),
+                period: str = Query("1m", pattern="^(1m|5m|15m|30m|60m|120m|240m|480m|1w|1mo|1d)$"),
                 limit: int = Query(400, ge=20, le=4500)):
     if code not in PRODUCT_BY_CODE:
         return JSONResponse({"error": "unknown code"}, status_code=404)
@@ -194,6 +195,11 @@ async def kline(code: str,
         bars = collector.state.daily.get(code) or store.get_daily(code, limit)
         bars = _drop_future(bars)
         return {"code": code, "period": period, "bars": bars[-limit:]}
+
+    # v3.1 新周期：统一走 App 取数口径（原生/派生多周期），保证 Web 曲线与手机一致。
+    if period in NEW_NATIVE_PERIODS or period in NEW_DERIVED_PERIODS:
+        return {"code": code, "period": period,
+                "bars": _app_kline_bars(code, period, limit)}
 
     base = _drop_future(collector.state.minute.get(code) or store.get_minute(code, 1200))
     if period == "1m":
@@ -283,8 +289,9 @@ async def analysis():
 #  - 既有接口 /api/kline/{code} 等输出保持字段名/结构不变
 # =====================================================================
 
-APP_PERIODS = ("1s", "30s", "1m", "5m", "15m", "30m", "60m", "1d")
-APP_REPAIR_PERIODS = ("1m", "5m", "15m", "30m", "60m", "1d")
+APP_PERIODS = ALL_PERIODS  # v3.1 扩到 13 档（含 2h/4h/8h/周K/月K）
+# 可聚合回补周期（从本地已有序列重算）；2h/4h 为原生直采，靠体检触发重新抓取补缺。
+APP_REPAIR_PERIODS = ("1m", "5m", "15m", "30m", "60m", "480m", "1w", "1mo", "1d")
 CHECK_DAYS = 7
 _CHECK_MS = CHECK_DAYS * 86400_000
 REPAIR_BATCH = 300
@@ -342,8 +349,17 @@ def _app_kline_bars(code, period, limit):
             ts = store.bar_ts_ms(b.get("ts"))
             if ts is not None and b.get("c") is not None:
                 bars.append(_ohlcv(b, ts))
-    elif period in _MULTI_STEP:
-        bars = [_ohlcv(b) for b in store.get_multi(code, period, limit)]
+    elif period in NEW_NATIVE_PERIODS:  # 2h/4h 原生，优先 kline_native
+        raw = store.get_native(code, period, limit)
+        if not raw:
+            raw = store.get_app(code, period, limit)
+        bars = [_ohlcv(b) for b in raw]
+    elif period in NEW_DERIVED_PERIODS or period in _MULTI_STEP:
+        # 8h/周K/月K + 既有 5/15/30/60m：优先 kline_multi，回退 kline_app
+        raw = store.get_multi(code, period, limit)
+        if not raw:
+            raw = store.get_app(code, period, limit)
+        bars = [_ohlcv(b) for b in raw]
     else:  # 1d
         bars = []
         for b in store.get_daily(code, limit):
@@ -401,12 +417,39 @@ def _run_check():
             expected = [b["ts"] for b in
                         store.aggregate_bars(win_bars, s * 60_000)]
             jobs.append((p, expected, store.multi_ts_set(code, p, cut)))
-        day_win = []
+        day_all = []
         for b in store.get_daily(code, 4500):
             t = store.bar_ts_ms(b.get("ts"))
-            if t is not None and t >= cut:
-                day_win.append(t)
+            if t is not None:
+                day_all.append(dict(b, ts=t))
+        day_win = [b["ts"] for b in day_all if b["ts"] >= cut]
         jobs.append(("1d", day_win, set(day_win)))   # 1d 基准==本地
+
+        # v3.1 新周期体检：
+        #  - 2h/4h 原生：以 kline_native 权威序列自身为基准（近 7 天 ts），
+        #    本地同源，主要纳入覆盖统计；缺失由 sync/repair 触发重新直采。
+        #  - 8h(480m)：由原生 60m 聚合的近 7 天桶为基准，比对 kline_multi。
+        #  - 周K/月K：由完整日线按自然周/月边界聚合，取最近若干桶为窗口
+        #    （自然月 1 号可能早于 cut，用「最近 N 桶」而非时间 cut 过滤）。
+        native = getattr(collector.state, "native", {}).get(code, {})
+        for p in NEW_NATIVE_PERIODS:
+            step = int(p[:-1])
+            src = native.get(step) or store.get_native(code, p, 1200)
+            w = [b["ts"] for b in src if b.get("ts") and b["ts"] >= cut]
+            jobs.append((p, w, set(w)))
+        for p in NEW_DERIVED_PERIODS:
+            if p == "480m":
+                base60 = native.get(60) or store.get_native(code, "60m", 1200)
+                agg = store.aggregate_bars(base60, 480 * 60_000)
+                expected = [b["ts"] for b in agg if b["ts"] >= cut]
+            elif p == "1w":
+                agg = store.aggregate_calendar(day_all, "week")
+                expected = [b["ts"] for b in agg[-8:]]     # 最近 8 个自然周
+            else:  # 1mo
+                agg = store.aggregate_calendar(day_all, "month")
+                expected = [b["ts"] for b in agg[-4:]]     # 最近 4 个自然月
+            local_set = store.multi_ts_set(code, p, 0)
+            jobs.append((p, expected, local_set))
 
         for period, window, local in jobs:
             if window:
@@ -465,14 +508,26 @@ def _build_state():
 
 
 async def _forecast_seven(code):
-    """七档预测：复用 forecast_one 建模逻辑，传入 APP_HORIZONS，CPU 密集放线程。"""
+    """全档预测：复用 forecast_one 建模逻辑，传入 APP_HORIZONS，CPU 密集放线程。
+
+    v3.1：透传 native（含 120m/240m），使 2h/4h 用源站原生序列建模，
+    与 Web /api/forecast 口径一致；否则 2h 会回退 1m 聚合而样本不足。
+    """
     p = PRODUCT_BY_CODE[code]
     mm = _drop_future(collector.state.minute.get(code)
                       or store.get_minute(code, 1200))
     dd = _drop_future(collector.state.daily.get(code)
                       or store.get_daily(code, 4500))
+    native = getattr(collector.state, "native", {}).get(code)
+    if not native and p["market"] == "inner":
+        # 冷启动/首轮尚未采集时，从库内已落的原生序列兜底（含 120m/240m）
+        native = {}
+        for step in NATIVE_STEPS:
+            bars = store.get_native(code, f"{step}m", 1200)
+            if bars:
+                native[step] = bars
     return await asyncio.to_thread(forecast_one, code, p["name"], mm, dd,
-                                   APP_HORIZONS)
+                                   APP_HORIZONS, native=native or None)
 
 
 def _server():
@@ -551,6 +606,7 @@ async def sync_repair():
         for code in PRODUCT_BY_CODE:
             minute = store.get_minute(code, 1200)
             day = store.get_daily(code, 4500)
+            native = getattr(collector.state, "native", {}).get(code, {})
             for period in APP_REPAIR_PERIODS:
                 rec = {"code": code, "period": period, "written": 0, "added": 0}
                 try:
@@ -558,6 +614,21 @@ async def sync_repair():
                         rec["written"] = len(minute)   # 源站落库基准本身，不写回
                     elif period == "1d":
                         rec["written"] = len(day)
+                    elif period == "480m":
+                        base60 = native.get(60) or store.get_native(code, "60m", 1200)
+                        agg = store.aggregate_bars(base60, 480 * 60_000)
+                        rec["written"] = len(agg)
+                        for i in range(0, len(agg), REPAIR_BATCH):
+                            rec["added"] += store.upsert_multi(
+                                code, period, agg[i:i + REPAIR_BATCH], only_new=True)
+                            await asyncio.sleep(REPAIR_RATE)
+                    elif period in ("1w", "1mo"):
+                        agg = store.aggregate_calendar(day, "week" if period == "1w" else "month")
+                        rec["written"] = len(agg)
+                        for i in range(0, len(agg), REPAIR_BATCH):
+                            rec["added"] += store.upsert_multi(
+                                code, period, agg[i:i + REPAIR_BATCH], only_new=True)
+                            await asyncio.sleep(REPAIR_RATE)
                     else:
                         agg = store.aggregate_bars(
                             minute, _MULTI_STEP[period] * 60_000)
@@ -572,14 +643,29 @@ async def sync_repair():
                     log.exception("sync/repair %s %s 失败", code, period)
                     rec["error"] = type(e).__name__
                 batches.append(rec)
+            # v3.1：2h/4h 为原生直采，重新抓取并幂等 upsert 回 kline_native。
+            if PRODUCT_BY_CODE[code]["market"] == "inner":
+                try:
+                    fresh_native = await collector._fetch_native(code)
+                    for step in NATIVE_STEPS:
+                        bars = fresh_native.get(step)
+                        if step in (120, 240) and bars:
+                            store.upsert_native(code, f"{step}m", bars)
+                            batches.append({"code": code, "period": f"{step}m",
+                                            "written": len(bars), "added": len(bars),
+                                            "note": "原生直采重取（INSERT OR REPLACE 幂等）"})
+                except Exception as e:  # noqa: BLE001
+                    log.exception("sync/repair native %s 失败", code)
+                    batches.append({"code": code, "period": "native",
+                                    "error": type(e).__name__})
         return {
             "ok": True,
             "batches": batches,
             "added": added,
-            "note": ("按「品种×周期」拆批回补：把本地累计 1m 按自然时间桶聚合成 "
-                     "5/15/30/60m 增量写入 kline_multi，每批 ≤300 根、批间限速、"
-                     "自动连续跑完；1m/1d 为源站落库基准序列本身不写回；"
-                     "1m 不插值不伪造；主键幂等，重复调用零新增。"
+            "note": ("按「品种×周期」拆批回补：1m 派生 5/15/30/60m、原生 60m 派生 "
+                     "8h(480m)、日线按自然周/月边界派生周K(1w)/月K(1mo)，增量写入 "
+                     "kline_multi；2h/4h 原生直采幂等重取；每批 ≤300 根、批间限速；"
+                     "全程 INSERT OR REPLACE / IGNORE 幂等，只补缺不删除、重复调用零新增。"
                      f"{NOTE_1M}。{NOTE_BUCKET}"),
         }
     except Exception as e:  # noqa: BLE001

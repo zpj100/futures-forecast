@@ -20,14 +20,15 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
 from . import store
-from .config import MULTI_PERIODS, PRODUCT_BY_CODE
+from .config import (ALL_PERIODS, MULTI_PERIODS, NEW_DERIVED_PERIODS,
+                     NEW_NATIVE_PERIODS, PRODUCT_BY_CODE)
 
 log = logging.getLogger("db_sync")
 
 router = APIRouter()
 
-# 八周期白名单（export / import 共用，与 main.APP_PERIODS 一致）
-_DB_PERIODS = ("1s", "30s", "1m", "5m", "15m", "30m", "60m", "1d")
+# 周期白名单（export / import 共用，与 main.APP_PERIODS 一致）—— v3.1 扩到 13 档
+_DB_PERIODS = ALL_PERIODS
 # 只读 kline_app 的四个多周期（源站段末口径）
 _APP_PERIODS = tuple(p for p, _ in MULTI_PERIODS)      # 5m/15m/30m/60m
 # 读取既有表全量的上限（既有表数据量有限：1m 源站上限约 1023 根）
@@ -98,6 +99,14 @@ def _source_note(period):
         return "1m 来自 kline_min，字符串 ts 已统一转 UTC 毫秒整数"
     if period == "1d":
         return "1d 来自 kline_day，字符串 ts 已统一转 UTC 毫秒整数"
+    if period in NEW_NATIVE_PERIODS:
+        return (f"{period} 取自服务端权威原生周期 kline_native（Sina type="
+                f"{period[:-1]} 直采，内盘，不经 1m 聚合）；无则手机上传 kline_app")
+    if period in NEW_DERIVED_PERIODS:
+        if period == "480m":
+            return "8h(480m) 由原生 60m 按 480 分钟自然桶聚合落 kline_multi；无则手机 kline_app"
+        return (f"{period}（周K/月K）由日线按自然周(周一)/自然月(1号)边界聚合落 "
+                "kline_multi；无则手机 kline_app")
     return (f"{period} 优先取自服务端权威原生多周期 kline_native（内盘直采，"
             "不经 1m 聚合）；无则回退聚合 kline_multi；再无则手机上传 kline_app")
 
@@ -117,12 +126,18 @@ def _export_rows(code, period):
     elif period == "1d":
         raw = store.get_daily(code, _ALL)               # ts 字符串
         rows = [_norm_bar(store.bar_ts_ms(b.get("ts")), b) for b in raw]
-    else:  # 5m/15m/30m/60m：优先服务端权威原生多周期（内盘直采），
-           # 回退聚合 kline_multi（外盘/历史），再回退手机上传 kline_app。
-           # 手机同步补缺时以此 authoritative 序列为准，避免把缺口反向污染到手机。
+    elif period in NEW_NATIVE_PERIODS:  # 2h/4h 原生直采：优先 kline_native
+        raw = store.get_native(code, period, _ALL)
+        if not raw:
+            raw = store.get_app(code, period, _ALL)
+        rows = [_norm_bar(b.get("ts"), b) for b in raw]
+    else:  # 5m/15m/30m/60m + v3.1 派生 8h/周K/月K：
+           # 优先服务端权威原生多周期（内盘直采），回退聚合 kline_multi（外盘/历史
+           # 及 8h/周K/月K），再回退手机上传 kline_app。手机补缺以本序列为准，
+           # 避免把缺口反向污染到手机。
         raw = store.get_native(code, period, _ALL)       # 内盘原生：最权威
         if not raw:
-            raw = store.get_multi(code, period, _ALL)     # 外盘/聚合回退
+            raw = store.get_multi(code, period, _ALL)     # 外盘/聚合/8h/周K/月K
         if not raw:
             raw = store.get_app(code, period, _ALL)       # 手机上传回退
         rows = [_norm_bar(b.get("ts"), b) for b in raw]

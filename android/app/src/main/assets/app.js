@@ -40,7 +40,12 @@
         catch (e) { return 'http://127.0.0.1:8123'; }
       })(),
       failedBatches: 0,
-      warns: []
+      warns: [],
+      // v3.1：同步对比窗口（交易日数），默认 7；持久化到 localStorage。
+      syncDays: (function () {
+        try { var v = parseInt(localStorage.getItem('ff_sync_days'), 10); return v > 0 ? v : 7; }
+        catch (e) { return 7; }
+      })()
     }
   };
 
@@ -52,6 +57,11 @@
     { k: '15m', label: '15分', step: 15 },
     { k: '30m', label: '30分', step: 30 },
     { k: '60m', label: '60分', step: 60 },
+    { k: '120m', label: '2时', step: 120 },
+    { k: '240m', label: '4时', step: 240 },
+    { k: '480m', label: '8时', step: 480 },
+    { k: '1w', label: '周K', step: 0 },   // 自然周K，服务端权威，本地不按1m回退聚合
+    { k: '1mo', label: '月K', step: 0 },  // 自然月K，服务端权威
     { k: '1d', label: '日线', step: 0 }
   ];
 
@@ -1143,7 +1153,7 @@
   // ---------------- 数据库同步（手机 ↔ 服务端） ----------------
 
   var DB_CODES = ['AL', 'AO', 'AHD'];
-  var DB_DOWN_PERIODS = ['1s', '30s', '1m', '5m', '15m', '30m', '60m', '1d'];
+  var DB_DOWN_PERIODS = ['1s', '30s', '1m', '5m', '15m', '30m', '60m', '120m', '240m', '480m', '1w', '1mo', '1d'];
   var DB_UP_PERIODS = ['1m', '5m', '15m', '30m', '60m', '1d'];
   var DB_LIMIT = 300;
   var DB_MAX_BATCH = 30;
@@ -1199,19 +1209,25 @@
     return dbJson(raw, '本地库状态');
   }
 
-  /** 服务端 ts 索引（索引对比同步第一步）；只回传 ts，体积极小。 */
-  function dbIndex(code, period) {
-    var r = dbGet('/api/db/index?code=' + encodeURIComponent(code)
-      + '&period=' + encodeURIComponent(period));
+  /** 服务端 ts 索引（索引对比同步第一步）；since>0 时只对比该窗口之后（v3.1 最近 N 交易日）。 */
+  function dbIndex(code, period, since) {
+    var url = '/api/db/index?code=' + encodeURIComponent(code)
+      + '&period=' + encodeURIComponent(period);
+    if (since > 0) url += '&since=' + since;
+    var r = dbGet(url);
     if (r.__err) return r;
     return { ts: (r.ts || []).map(Number) };
   }
 
-  /** 本地 ts 索引（Native.localIndex）。 */
-  function dbLocalIndex(code, period) {
-    if (!N || typeof N.localIndex !== 'function') return { __err: '当前环境不支持 Native.localIndex' };
+  /** 本地 ts 索引（Native.localIndex）；since>0 时只回窗口内的 ts。 */
+  function dbLocalIndex(code, period, since) {
+    if (!N) return { __err: '当前环境不支持 Native.localIndex' };
     var raw;
-    try { raw = N.localIndex(code, period); } catch (e) { return { __err: dbHint(e) }; }
+    try {
+      raw = (since > 0 && typeof N.localIndexSince === 'function')
+        ? N.localIndexSince(code, period, since)
+        : N.localIndex(code, period);
+    } catch (e) { return { __err: dbHint(e) }; }
     var o = dbJson(raw, '本地索引');
     if (o.__err) return o;
     return { ts: (o.ts || []).map(Number) };
@@ -1274,6 +1290,23 @@
     try { localStorage.setItem('ff_db_base', S.db.base); } catch (e) { /* ignore */ }
   }
 
+  /** v3.1：读取并持久化「对比窗口交易日数」，返回有效值（1..120，默认 7）。 */
+  function saveSyncDays() {
+    var el = $('#syncDays');
+    var v = el ? parseInt(String(el.value || '').trim(), 10) : NaN;
+    if (!(v > 0)) v = S.db.syncDays || 7;
+    v = Math.max(1, Math.min(120, v));
+    S.db.syncDays = v;
+    if (el) el.value = String(v);
+    try { localStorage.setItem('ff_sync_days', String(v)); } catch (e) { /* ignore */ }
+    return v;
+  }
+
+  /** 把 N 个交易日换算为毫秒窗口近似值（自然日×1.5 覆盖周末，向上取整）。 */
+  function syncSinceMs(days) {
+    return Date.now() - Math.ceil(days * 1.5) * 86400 * 1000;
+  }
+
   function dbInfo(text, cls) {
     var el = $('#dbInfo');
     if (!el) return;
@@ -1332,6 +1365,8 @@
     if (DEMO || !N) { dbInfo('演示模式（浏览器预览）不支持数据库同步', 'err'); return; }
     if (N.authValid && !N.authValid()) { dbInfo('登录已过期，请重新登录后再同步', 'err'); return; }
     saveDbBase();
+    var syncDays = saveSyncDays();
+    var sinceMs = syncSinceMs(syncDays);   // v3.1：只对比最近 N 交易日
     var downOn = !!($('#syncDownOn') && $('#syncDownOn').checked);
     var upOn = !!($('#syncUpOn') && $('#syncUpOn').checked);
     if (!downOn && !upOn) { dbInfo('请先开启「下拉更新」或「上推更新」至少一个方向', 'err'); return; }
@@ -1362,7 +1397,8 @@
     var ci = 0, done = 0;
     var stat = { down: 0, up: 0, net: 0, idxDown: 0, idxUp: 0 };
 
-    dbInfo('已连接服务端，索引对比同步（' + (downOn ? '下拉' : '') + (downOn && upOn ? ' + ' : '')
+    dbInfo('已连接服务端，索引对比同步（最近 ' + syncDays + ' 交易日 · '
+      + (downOn ? '下拉' : '') + (downOn && upOn ? ' + ' : '')
       + (upOn ? '上推' : '') + '，共 ' + M + ' 组合）…', '');
     progSet('#dbProgWrap', 0, '准备同步…', 'indet');
 
@@ -1385,10 +1421,10 @@
       progSet('#dbProgWrap', Math.round(done / M * 100), lb, '');
       dbInfo(lb, '');
 
-      // 第一步：取两端索引
-      var si = dbIndex(c.code, c.period);
+      // 第一步：取两端索引（v3.1 只对比最近 N 交易日的 ts，避免拉全量历史）
+      var si = dbIndex(c.code, c.period, sinceMs);
       if (si.__err) { dbWarn(lb + ' 服务端索引失败：' + si.__err); nextCombo(); advance(); return; }
-      var li = dbLocalIndex(c.code, c.period);
+      var li = dbLocalIndex(c.code, c.period, sinceMs);
       if (li.__err) { dbWarn(lb + ' 本地索引失败：' + li.__err); nextCombo(); advance(); return; }
       var sSet = toSet(si.ts || []);
       var lSet = toSet(li.ts || []);
@@ -1610,6 +1646,9 @@
   function initDb() {
     var el = $('#dbServerBase');
     if (el) el.value = S.db.base;
+    // v3.1 对比窗口天数
+    var sd = $('#syncDays');
+    if (sd) sd.value = String(S.db.syncDays);
     // 同步方向开关持久化
     try {
       var d = localStorage.getItem('ff_sync_down');

@@ -24,7 +24,7 @@
     <div class="brand">
       <span class="brand-dot"></span>
       <b>学记期货</b>
-      <i id="brandVer">v3.0.1</i>
+      <i id="brandVer">v3.1.0</i>
     </div>
     <div class="hdr-right">
       <span id="userBadge" class="user-badge" hidden></span>
@@ -206,6 +206,8 @@
         <input id="dbServerBase" class="input" value="http://127.0.0.1:8000" placeholder="http://127.0.0.1:8000" autocapitalize="off" spellcheck="false" autocomplete="off">
         <label class="chk"><input type="checkbox" id="syncDownOn" checked><span>下拉更新（服务器 → 手机）：先对比索引，只补缺失 bar</span></label>
         <label class="chk"><input type="checkbox" id="syncUpOn" checked><span>上推更新（手机 → 服务器）：先对比索引，只传多余 bar</span></label>
+        <div class="field-label">对比窗口（最近 N 个交易日，默认 7）</div>
+        <input id="syncDays" class="input" type="number" min="1" max="120" value="7" placeholder="7" inputmode="numeric">
         <div class="row-btns">
           <button class="btn" id="btnDbSync">与服务端同步</button>
           <button class="btn ghost" id="btnDbTest">测试连接</button>
@@ -248,7 +250,7 @@
             <span id="syncProgPct">0%</span>
           </div>
         </div>
-        <div class="hint" id="syncInfo">同步先体检最近 7 天完整性，再增量同步到最新（日线回溯 180 天）：逐根比对源站与本地，缺失或整段被清空就回补，无缺失才走增量。源站每周期最多 1023 根（1 分钟线约 2 个交易日），补不到的会如实标出覆盖起点；秒级只能本机采集。</div>
+        <div class="hint" id="syncInfo">同步先体检最近 7 天完整性，再增量同步到最新（日线回溯 180 天）：逐根比对源站与本地，缺失或整段被清空就回补，无缺失才走增量。v3.1 新增 2h/4h（原生）、8h/周K/月K（自然周/月边界，服务端同步），全程只补缺不删除。源站每周期最多 1023 根（1 分钟线约 2 个交易日），补不到的如实标注；秒级只能本机采集。</div>
         <div class="row-btns">
           <button class="btn ghost danger" id="btnClearFc">清空预测记录</button>
         </div>

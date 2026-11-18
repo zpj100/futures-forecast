@@ -575,8 +575,9 @@ function renderDbStatus(db) {
   const head = el('div', 'db-head', '各品种×周期覆盖（根数）');
   wrap.append(head);
   const grid = el('div', 'db-grid');
+  const periods = ['1m', '5m', '15m', '30m', '60m', '120m', '240m', '480m', '1w', '1mo', '1d'];
   for (const p of state.products) {
-    for (const period of ['1m', '5m', '15m', '30m', '60m', '1d']) {
+    for (const period of periods) {
       const k = `${p.code}|${period}`;
       const rec = db.periods[k] || { n: 0 };
       const cell = el('div', 'db-cell');
@@ -804,6 +805,33 @@ $('#btnAutofill').addEventListener('click', async () => {
     await loadDbStatus();
   } catch (e) { toast('补全失败：' + e.message, 'err'); }
   $('#btnAutofill').disabled = false;
+});
+
+// 数据体检：近 N 天逐根比对各周期 → 有缺失则幂等回补（只补缺、不删除）
+$('#btnSyncCheck').addEventListener('click', async () => {
+  const btn = $('#btnSyncCheck');
+  const box = $('#syncCheckStatus');
+  btn.disabled = true;
+  box.hidden = false;
+  box.textContent = '正在体检近 7 天各周期数据…';
+  try {
+    const before = await getJSON('/api/sync/check');
+    let heal = null;
+    if (before && (before.missing > 0 || before.cleared > 0)) {
+      box.textContent = `发现缺失 ${before.missing} 根 / ${before.gaps} 段，正在回补（只补缺不删除）…`;
+      heal = await postJSON('/api/sync/repair', {});
+    }
+    const after = heal ? await getJSON('/api/sync/check') : before;
+    const seg = [
+      `体检 ${before.scanned || 0} 组`,
+      `缺失 ${before.missing || 0} 根 / ${before.gaps || 0} 段`,
+    ];
+    if (heal) seg.push(`回补新增 ${heal.added || 0} 根`);
+    seg.push(`复核剩余缺失 ${after.missing || 0} 根`);
+    box.textContent = seg.join(' · ') + '（含 2h/4h/8h/周K/月K；全程幂等不删除）';
+    await loadDbStatus();
+  } catch (e) { box.textContent = '体检失败：' + e.message; }
+  btn.disabled = false;
 });
 
 $('#btnRefreshFc').addEventListener('click', async () => {

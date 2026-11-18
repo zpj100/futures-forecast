@@ -8,8 +8,8 @@ import time
 from datetime import datetime, timezone
 
 from . import store
-from .config import (APP_HORIZONS, KLINE_INTERVAL, NEWS_INTERVAL, PRODUCT_BY_CODE,
-                     SNAPSHOT_INTERVAL)
+from .config import (APP_HORIZONS, KLINE_INTERVAL, NATIVE_STEPS, NEWS_INTERVAL,
+                     PRODUCT_BY_CODE, SNAPSHOT_INTERVAL)
 from .datasource import news, sina
 from .datasource.sina import _drop_future
 from .model.forecaster import forecast_one
@@ -69,13 +69,14 @@ def _err(summary: str) -> None:
 
 
 async def _fetch_native(code: str) -> dict[int, list[dict]]:
-    """抓取内盘原生 5/15/30/60m 序列（Sina 直采），归一化为 ms ts，返回 {step: bars}。
+    """抓取内盘原生分钟序列（Sina 直采，5/15/30/60/120/240m），归一化为 ms ts。
 
+    2h(120)/4h(240) 为 v3.1 新增原生周期（源站 type=120/240 实测各 1023 根）。
     外盘(LME)原生分钟接口仅返回当前交易时段、无法回溯，不具备多周期历史价值，
     故只对内盘调用；外盘预测仍走既有「1m 聚合」路径（样本不足时如实标数据不足）。
     """
     out: dict[int, list[dict]] = {}
-    for step in (5, 15, 30, 60):
+    for step in NATIVE_STEPS:
         try:
             bars = await sina.fetch_minute(code, step)
         except Exception as e:  # noqa: BLE001
@@ -171,6 +172,9 @@ async def tick_klines() -> None:
                 # 外盘/无原生周期仍依赖此聚合，内盘预测优先用原生（见 forecast_one）。
                 if mm:
                     store.sync_multi_incremental(code, mm)
+                # v3.1 新增派生周期：8h 由原生 60m 聚合、周K/月K 由日线按自然日历聚合。
+                # 只补缺/更新尾部桶，不删除历史。
+                store.sync_derived_periods(code, native, d)
                 # CPU 密集建模放线程，避免阻塞事件循环导致 WS/API 停摆
                 state.forecast[code] = await asyncio.to_thread(
                     forecast_one, code, p["name"], mm, dd, APP_HORIZONS,
@@ -214,6 +218,8 @@ async def bootstrap() -> None:
         # 冷启动也把库里已有的 1m 历史增量聚合成多周期，避免新增表长期为空
         if state.minute[code]:
             store.sync_multi_incremental(code, state.minute[code])
+        # v3.1 冷启动先由已有日线补周K/月K（外盘也有日线，周/月K不依赖原生）
+        store.sync_derived_periods(code, None, state.daily[code])
         # 冷启动直采内盘原生多周期，使首轮预测即可用原生序列（外盘跳过）
         if PRODUCT_BY_CODE[code]["market"] == "inner":
             try:
@@ -221,6 +227,8 @@ async def bootstrap() -> None:
                 for step, bars in native.items():
                     store.upsert_native(code, f"{step}m", bars)
                 state.native[code] = native
+                # 原生 60m 到位后补 8h 派生周期
+                store.sync_derived_periods(code, native, state.daily[code])
             except Exception as e:  # noqa: BLE001
                 _report(f"bootstrap native {code}", e)
     state.news = store.get_news(120)

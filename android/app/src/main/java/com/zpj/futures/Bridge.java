@@ -783,9 +783,15 @@ public class Bridge {
     /** 本地索引：返回该 (code,period) 的 ts 升序数组（毫秒），供索引对比同步。 */
     @JavascriptInterface
     public String localIndex(String code, String period) {
+        return localIndexSince(code, period, 0L);
+    }
+
+    /** v3.1：带 since 的本地索引（毫秒），只回 ts>since，用于「最近 N 交易日」对比窗口。 */
+    @JavascriptInterface
+    public String localIndexSince(String code, String period, long sinceMs) {
         if (!codeAllowed(code) || !periodAllowed(period)) return errJson("非法的品种或周期");
         try {
-            Set<Long> ts = store.klineTsSet(code, period, 0L);
+            Set<Long> ts = store.klineTsSet(code, period, Math.max(0L, sinceMs));
             List<Long> sorted = new ArrayList<>(ts);
             java.util.Collections.sort(sorted);
             JSONArray arr = new JSONArray();

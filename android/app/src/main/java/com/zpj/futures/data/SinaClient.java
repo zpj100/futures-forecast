@@ -267,6 +267,8 @@ public class SinaClient {
         if ("15m".equals(period)) return 15;
         if ("30m".equals(period)) return 30;
         if ("60m".equals(period)) return 60;
+        if ("120m".equals(period)) return 120;   // v3.1 2h 原生
+        if ("240m".equals(period)) return 240;   // v3.1 4h 原生
         return 1;
     }
 

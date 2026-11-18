@@ -60,26 +60,52 @@ HORIZONS = [
     ("5m", "5分钟", 5, "minute", 5),
     ("10m", "10分钟", 10, "minute", 10),
     ("1h", "1小时", 60, "minute", 60),
+    ("2h", "2小时", 120, "minute", 120),
     ("8h", "8小时", 480, "daily", 1),
     ("1d", "1天", 1440, "daily", 1),
+    ("7d", "7日(周)", 10080, "daily", 7),
+    ("30d", "30日(月)", 43200, "daily", 30),
 ]
 
-# App 对照接口使用的七档（与 Android Forecaster.HORIZONS 一致：1/5/15/30/240/480/1440 分钟）。
-# 既有 /api/forecast 仍只由 HORIZONS 六档驱动；forecast_one 通过可选参数切到本定义算七档，
-# 从而「30m/4h 用聚合序列补算」，样本不足时沿用 _empty 的「数据不足 / p_up=0.5」，不伪造精度。
+# App 对照接口使用的周期档（与 Android Forecaster.HORIZONS 一致）。
+# 既有 /api/forecast 由 HORIZONS 驱动；forecast_one 传本定义算全档，
+# 从而「2h/4h 用原生/聚合序列、7d/30d 用日线周月标签」；样本不足时沿用 _empty
+# 的「数据不足 / p_up=0.5」，不伪造精度。
 APP_HORIZONS = [
     ("1m", "1分钟", 1, "minute", 1),
     ("5m", "5分钟", 5, "minute", 5),
     ("15m", "15分钟", 15, "minute", 15),
     ("30m", "30分钟", 30, "minute", 30),
+    ("1h", "1小时", 60, "minute", 60),
+    ("2h", "2小时", 120, "minute", 120),
     ("4h", "4小时", 240, "minute", 240),
     ("8h", "8小时", 480, "daily", 1),
     ("1d", "1天", 1440, "daily", 1),
+    ("7d", "7日(周)", 10080, "daily", 7),
+    ("30d", "30日(月)", 43200, "daily", 30),
 ]
 
 # 多周期落库：从 1m 序列按「自然时间桶起点」聚合出的派生周期 (period, step 分钟)。
 # backend 内部只用这一种桶口径（毫秒 ts），与 Android aggregateByTime 一致。
 MULTI_PERIODS = [("5m", 5), ("15m", 15), ("30m", 30), ("60m", 60)]
+
+# 源站原生分钟周期（Sina getFewMinLine type=分钟数；实测 120/240 可用，>=480 返回 0）。
+# 5/15/30/60/120/240 直采落 kline_native；外盘无原生历史，跳过。
+NATIVE_STEPS = (5, 15, 30, 60, 120, 240)
+# 由原生序列二次聚合的派生周期 (period, 基础原生 step 分钟, 目标 step 分钟)。
+# 8h 用 60m 原生按 480min 自然桶聚合（1m 仅 1023 根，不足以覆盖 8h 有意义历史）。
+DERIVED_FROM_NATIVE = [("480m", 60, 480)]
+# 由日线按自然日历边界聚合成周K/月K (period, kind)；kind: week=周一为起点 / month=1号为起点。
+CALENDAR_PERIODS = [("1w", "week"), ("1mo", "month")]
+
+# v3.1 新增周期统一清单（供 kline / 同步 / 体检白名单共用，避免散落硬编码）。
+NEW_NATIVE_PERIODS = ("120m", "240m")            # 源站原生直采，落 kline_native
+NEW_DERIVED_PERIODS = ("480m", "1w", "1mo")      # 二次聚合，落 kline_multi
+NEW_PERIODS = NEW_NATIVE_PERIODS + NEW_DERIVED_PERIODS
+# 所有可用周期（既有 8 档 + 新增 5 档）。
+ALL_PERIODS = ("1s", "30s", "1m", "5m", "15m", "30m", "60m", "1d") + NEW_PERIODS
+# 可聚合回补的多周期（既有 4 档 + 8h + 周K + 月K；2h/4h 为原生，靠直采/体检拉取）。
+AGG_MULTI_PERIODS = ("5m", "15m", "30m", "60m", "480m", "1w", "1mo")
 
 # Seconds between realtime snapshot captures (drives the "second-level" archive).
 SNAPSHOT_INTERVAL = int(os.getenv("FF_SNAPSHOT_INTERVAL", "3"))

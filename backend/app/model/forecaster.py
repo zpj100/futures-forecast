@@ -262,12 +262,13 @@ def _ridge_forecast(close: np.ndarray, high: np.ndarray, low: np.ndarray,
 def forecast_one(code: str, name: str, minute_bars: list[dict],
                  daily_bars: list[dict], horizons=None,
                  native: dict | None = None) -> dict:
-    """多档预测。horizons 缺省为 HORIZON_DEFS（既有 /api/forecast 的六档，输出不变）；
-    传入 APP_HORIZONS 时按七档计算（/api/app/forecast 用，30m/4h 由聚合序列补算）。
+    """多档预测。horizons 缺省为 HORIZON_DEFS（/api/forecast）；传入 APP_HORIZONS
+    时按全档计算（/api/app/forecast 用）。v3.1 新增：2h 用原生 120m 序列、
+    7d/30d 用日线序列（step=7/30，前向标签即未来 7/30 根日线，对齐周K/月K语义）。
     native 为 {step(int): [bars]} 的内盘原生多周期序列（ms ts）：当某分钟档的
     step 命中且有足够样本时，直接以原生序列建模（根治 1m 聚合样本不足），否则
     回退既有「1m 时间桶聚合」。建模逻辑与 _empty 的「数据不足 / p_up=0.5」一致，
-    不伪造精度（外盘无原生历史、4h 无原生周期时仍如实标数据不足）。
+    不伪造精度（外盘无原生历史时仍如实标数据不足）。
     """
     horizon_defs = horizons or HORIZON_DEFS
     out: list[dict] = []
@@ -388,8 +389,9 @@ def forecast_one(code: str, name: str, minute_bars: list[dict],
         notes = []
         if best_hit < 0.52:
             notes.append("各信号验证胜率均接近随机，结论偏中性")
-        if series == "daily" and key in ("8h", "1d"):
-            notes.append("基于日线序列")
+        if series == "daily" and key in ("8h", "1d", "7d", "30d"):
+            notes.append("基于日线序列" + (
+                "（周K语义）" if key == "7d" else "（月K语义）" if key == "30d" else ""))
         note = "；".join(notes)
 
         out.append({

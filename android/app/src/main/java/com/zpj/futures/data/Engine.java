@@ -55,11 +55,12 @@ public class Engine {
     private final Map<String, List<Bar>> klineCache = new ConcurrentHashMap<>();
     private final Map<String, JSONObject> forecasts = new ConcurrentHashMap<>();
 
-    /** 支持的周期，顺序即设置页展示顺序。 */
-    public static final String[] PERIODS = {"1m", "5m", "15m", "30m", "60m", "1d"};
+    /** 支持的周期，顺序即设置页展示顺序。v3.1 加 2h/4h/8h/周K/月K。 */
+    public static final String[] PERIODS = {"1m", "5m", "15m", "30m", "60m",
+            "120m", "240m", "480m", "1w", "1mo", "1d"};
 
-    /** 分钟周期白名单：各周期 ts 一律以 sina.minute(code, typeOf(period)) 为唯一落库口径。 */
-    private static final String[] MINUTE_PERIODS = {"1m", "5m", "15m", "30m", "60m"};
+    /** 手机自抓的原生分钟周期（Sina type=分钟数）；8h/周K/月K 源站无原生，靠服务端同步落库。 */
+    private static final String[] MINUTE_PERIODS = {"1m", "5m", "15m", "30m", "60m", "120m", "240m"};
 
     private volatile long lastTick = 0;
     private volatile long lastKline = 0;
@@ -975,9 +976,11 @@ public class Engine {
 
     /** 各品种要同步的周期；伦铝（外盘）只有日线与 1 分钟分时。 */
     private static String[] periodsOf(String code) {
+        // 内盘自抓 1m/5m/15m/30m/60m/2h/4h；8h/周K/月K 源站无原生，靠服务端同步落库，
+        // 不进体检自抓集合（避免对 type=480 等无效周期反复请求）。
         return "AHD".equals(code)
                 ? new String[]{"1d", "1m"}
-                : new String[]{"1d", "1m", "5m", "15m", "30m", "60m"};
+                : new String[]{"1d", "1m", "5m", "15m", "30m", "60m", "120m", "240m"};
     }
 
     private static String labelOf(String period) {
@@ -986,6 +989,16 @@ public class Engine {
                 return "日线";
             case "60m":
                 return "60分钟";
+            case "120m":
+                return "2小时";
+            case "240m":
+                return "4小时";
+            case "480m":
+                return "8小时";
+            case "1w":
+                return "周K";
+            case "1mo":
+                return "月K";
             case "30m":
                 return "30分钟";
             case "15m":

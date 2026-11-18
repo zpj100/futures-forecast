@@ -7,7 +7,13 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from .config import DB_PATH, MULTI_PERIODS, PRODUCT_BY_CODE
+from .config import (DB_PATH, MULTI_PERIODS, NEW_DERIVED_PERIODS,
+                     NEW_NATIVE_PERIODS, PRODUCT_BY_CODE)
+
+# 所有存于 kline_multi 的周期（既有派生 + 8h + 周K + 月K）。
+_MULTI_ALL = tuple(p for p, _ in MULTI_PERIODS) + NEW_DERIVED_PERIODS
+# 所有存于 kline_native 的周期（既有原生 + 2h + 4h）。
+_NATIVE_ALL = tuple(f"{s}m" for s in (5, 15, 30, 60)) + NEW_NATIVE_PERIODS
 
 # Market timestamps from Sina are Beijing time.
 CST = timezone(timedelta(hours=8))
@@ -384,6 +390,46 @@ def aggregate_bars(bars: Iterable[dict], step_ms: int) -> list[dict]:
     return [out[k] for k in sorted(out)]
 
 
+def aggregate_calendar(bars: Iterable[dict], kind: str) -> list[dict]:
+    """按自然日历边界把日线聚合成周K/月K，返回 [{ts(ms int),o,h,l,c,v}] 升序。
+
+    kind="week" : 以周一 00:00 CST 为桶起点（ISO 周，跨月的周归属含周一那周）。
+    kind="month": 以每月 1 号 00:00 CST 为桶起点。
+    首 open / 末 close / max high / min low / sum vol；日线 ts 可字符串或毫秒数。
+    桶起点取「该周周一 / 该月 1 号 00:00 CST」的 epoch 毫秒，与 backend 自然桶口径一致。
+    不做插值：某自然周/月无交易日则无该桶。
+    """
+    from datetime import date as _date
+    out: dict[int, dict] = {}
+    for b in bars:
+        ts = bar_ts_ms(b.get("ts") if b.get("ts") is not None else b.get("t"))
+        c = b.get("c")
+        if ts is None or c is None:
+            continue
+        d = datetime.fromtimestamp(ts / 1000, CST).date()
+        if kind == "week":
+            anchor = d - timedelta(days=d.weekday())     # 周一
+        elif kind == "month":
+            anchor = _date(d.year, d.month, 1)           # 1 号
+        else:
+            raise ValueError(f"unknown calendar kind: {kind}")
+        start = int(datetime(anchor.year, anchor.month, anchor.day,
+                             tzinfo=CST).timestamp() * 1000)
+        o = b.get("o") if b.get("o") is not None else c
+        h = b.get("h") if b.get("h") is not None else c
+        l = b.get("l") if b.get("l") is not None else c
+        v = b.get("v") if b.get("v") is not None else 0.0
+        cur = out.get(start)
+        if cur is None:
+            out[start] = {"ts": start, "o": o, "h": h, "l": l, "c": c, "v": v}
+        else:
+            cur["h"] = max(cur["h"], h)
+            cur["l"] = min(cur["l"], l)
+            cur["c"] = c
+            cur["v"] = cur["v"] + v
+    return [out[k] for k in sorted(out)]
+
+
 # ------------------------------------------------------------- kline_multi
 
 def upsert_multi(code: str, period: str, bars: Iterable[dict],
@@ -482,6 +528,34 @@ def sync_multi_incremental(code: str, minute_bars: list[dict]) -> int:
     return written
 
 
+def sync_derived_periods(code: str,
+                         native: dict[int, list[dict]] | None,
+                         daily_bars: list[dict]) -> int:
+    """落库 v3.1 新增派生周期（只补缺/更新尾部桶，不删除历史）。
+
+    - 8h(480m)：由原生 60m 序列按 480 分钟自然桶聚合（外盘无原生则跳过，
+      下次由 /api/sync/repair 用可用序列补）。
+    - 周K(1w)/月K(1mo)：由日线按自然周(周一)/自然月(1号)边界聚合。
+    返回本轮写入根数。全程 INSERT OR REPLACE 幂等，不触碰已有更早桶。
+    """
+    from .config import CALENDAR_PERIODS, DERIVED_FROM_NATIVE
+
+    written = 0
+    for period, base_step, target_step in DERIVED_FROM_NATIVE:
+        base = (native or {}).get(base_step)
+        if not base:
+            continue
+        agg = aggregate_bars(base, target_step * 60_000)
+        if agg:
+            written += upsert_multi(code, period, agg)
+    if daily_bars:
+        for period, kind in CALENDAR_PERIODS:
+            agg = aggregate_calendar(daily_bars, kind)
+            if agg:
+                written += upsert_multi(code, period, agg)
+    return written
+
+
 # ------------------------------------------------------------- kline_native
 # 服务端权威原生多周期（内盘 5/15/30/60m 直接取自 Sina 原生接口，不经 1m 聚合）。
 # ts 一律毫秒整数；bars 由调用方（collector）完成 ts 归一化与 c 校验。
@@ -569,12 +643,21 @@ def period_stats() -> dict:
                 if r:
                     first = bar_ts_ms(r[0]) or 0
             stats[period] = {"n": n, "from": first}
-        for period, _ in MULTI_PERIODS:
+        for period in _MULTI_ALL:
             n = int(c.execute(
                 "SELECT COUNT(*) FROM kline_multi WHERE period=?",
                 (period,)).fetchone()[0])
             r = c.execute(
                 "SELECT MIN(ts) FROM kline_multi WHERE period=?",
+                (period,)).fetchone()
+            first = int(r[0]) if r and r[0] is not None else 0
+            stats[period] = {"n": n, "from": first}
+        for period in _NATIVE_ALL:
+            n = int(c.execute(
+                "SELECT COUNT(*) FROM kline_native WHERE period=?",
+                (period,)).fetchone()[0])
+            r = c.execute(
+                "SELECT MIN(ts) FROM kline_native WHERE period=?",
                 (period,)).fetchone()
             first = int(r[0]) if r and r[0] is not None else 0
             stats[period] = {"n": n, "from": first}
@@ -592,9 +675,15 @@ def coverage_starts() -> dict:
                     f"SELECT ts FROM {table} WHERE code=? ORDER BY ts ASC LIMIT 1",
                     (code,)).fetchone()
                 out[f"{code}|{period}"] = (bar_ts_ms(r[0]) or 0) if r else 0
-            for period, _ in MULTI_PERIODS:
+            for period in _MULTI_ALL:
                 r = c.execute(
                     "SELECT MIN(ts) FROM kline_multi WHERE code=? AND period=?",
+                    (code, period)).fetchone()
+                out[f"{code}|{period}"] = (
+                    int(r[0]) if r and r[0] is not None else 0)
+            for period in _NATIVE_ALL:
+                r = c.execute(
+                    "SELECT MIN(ts) FROM kline_native WHERE code=? AND period=?",
                     (code, period)).fetchone()
                 out[f"{code}|{period}"] = (
                     int(r[0]) if r and r[0] is not None else 0)
@@ -754,7 +843,7 @@ def db_status() -> dict:
     字符串/秒 ts 统一经 bar_ts_ms 转毫秒整数；app_table 覆盖 kline_app
     各 (code,period) 计数并补齐三品种×四周期默认 0；snapshots 为全表行数。
     """
-    multi_periods = tuple(p for p, _ in MULTI_PERIODS)
+    multi_periods = _MULTI_ALL
     periods: dict[str, dict] = {}
     with _lock:
         c = _connect()
@@ -770,6 +859,14 @@ def db_status() -> dict:
             for period in multi_periods:
                 r = c.execute(
                     "SELECT COUNT(*), MIN(ts), MAX(ts) FROM kline_multi"
+                    " WHERE code=? AND period=?", (code, period)).fetchone()
+                n = int(r[0]) if r and r[0] is not None else 0
+                lo = int(r[1]) if n and r[1] is not None else 0
+                hi = int(r[2]) if n and r[2] is not None else 0
+                periods[f"{code}|{period}"] = {"n": n, "min": lo, "max": hi}
+            for period in _NATIVE_ALL:
+                r = c.execute(
+                    "SELECT COUNT(*), MIN(ts), MAX(ts) FROM kline_native"
                     " WHERE code=? AND period=?", (code, period)).fetchone()
                 n = int(r[0]) if r and r[0] is not None else 0
                 lo = int(r[1]) if n and r[1] is not None else 0

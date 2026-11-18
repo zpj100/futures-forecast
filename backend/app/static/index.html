@@ -14,7 +14,7 @@
         <path d="M3 17l5-6 4 4 5-8 4 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="brand-name">期货趋势预测</span>
-      <span id="brandVer" class="brand-ver">v3.0.1</span>
+      <span id="brandVer" class="brand-ver">v3.1.0</span>
     </div>
     <div class="status">
       <span id="connDot" class="dot offline"></span>
@@ -49,6 +49,11 @@
           <button data-period="15m">15分</button>
           <button data-period="30m">30分</button>
           <button data-period="60m">1时</button>
+          <button data-period="120m" title="2小时">2时</button>
+          <button data-period="240m" title="4小时">4时</button>
+          <button data-period="480m" title="8小时">8时</button>
+          <button data-period="1w" title="自然周K">周K</button>
+          <button data-period="1mo" title="自然月K">月K</button>
           <button data-period="1d">日线</button>
         </div>
         <div class="chart-wrap">
@@ -145,8 +150,12 @@
       <div class="panel">
         <div class="panel-head">
           <h2>数据库与启动自检</h2>
-          <button id="btnAutofill" class="btn ghost">一键启动补全</button>
+          <div class="row-btns">
+            <button id="btnSyncCheck" class="btn ghost">数据体检</button>
+            <button id="btnAutofill" class="btn ghost">一键启动补全</button>
+          </div>
         </div>
+        <div class="db-block" id="syncCheckStatus" hidden></div>
         <div class="db-block" id="dbStatus">加载中…</div>
         <div class="db-block" id="autofillStatus">加载中…</div>
       </div>
