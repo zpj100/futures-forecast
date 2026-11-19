@@ -14,6 +14,8 @@ const state = {
   hzCode: 'AL',
   histCode: 'AL',
   histDays: 30,
+  newsCode: 'ALL',   // ALL=混合流（按时间倒序）；其余品种为筛选
+  newsLimit: 30,
   hover: null,
   refreshMs: 15000,
   theme: 'dark',
@@ -567,6 +569,85 @@ function renderHistory(d) {
   }
 }
 
+/* ------------------------------------------------------------------- news */
+const IMPACT_CLS = { '利好': 'up', '利空': 'down', '中性': 'muted' };
+
+function fmtNewsTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return String(ts).slice(0, 16);
+  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit' });
+}
+
+function renderNews(d) {
+  const wrap = $('#newsList');
+  wrap.textContent = '';
+  const items = (d && d.news) || [];
+  if (d && d.note) $('#newsMeta').textContent =
+    `每 ${d.interval_min || 30} 分钟自动采集 · ${d.note}`;
+  if (!items.length) {
+    wrap.append(el('p', 'muted sm', '暂无该品种新闻（新闻每 30 分钟采集一次）'));
+    return;
+  }
+  for (const n of items) {
+    const card = el('div', 'news-item');
+    const head = el('div', 'news-item-head');
+    const impact = n.impact || '中性';
+    head.append(el('span', 'news-impact ' + (IMPACT_CLS[impact] || ''), impact));
+    // 混合流模式显示品种标签
+    if (state.newsCode === 'ALL' && n.codes) {
+      const codeLabels = { AL: '电解铝', AO: '氧化铝', AHD: '伦铝' };
+      const tags = String(n.codes).split(',').map(c => codeLabels[c] || c).join('/');
+      head.append(el('span', 'news-code-tag', tags));
+    }
+    head.append(el('span', 'muted sm', n.source || ''));
+    head.append(el('span', 'muted sm', fmtNewsTime(n.ts)));
+    card.append(head);
+    const title = n.url
+      ? el('a', 'news-title', n.title || '')
+      : el('div', 'news-title', n.title || '');
+    if (n.url) { title.href = n.url; title.target = '_blank'; title.rel = 'noopener noreferrer'; }
+    card.append(title);
+    if (n.summary) card.append(el('div', 'news-summary muted sm', n.summary));
+    wrap.append(card);
+  }
+  $('#newsMore').hidden = items.length < state.newsLimit;
+}
+
+async function loadNews(reset) {
+  if (reset) state.newsLimit = 30;
+  const codeParam = state.newsCode === 'ALL' ? '' : `&code=${encodeURIComponent(state.newsCode)}`;
+  const d = await getJSON(`/api/news?limit=${state.newsLimit}${codeParam}`);
+  renderNews(d);
+}
+
+async function newsLlmAnalyze() {
+  const box = $('#newsLlmResult');
+  const btn = $('#btnNewsLlm');
+  // 混合流模式：用行情页当前品种；若已筛选则用筛选品种
+  const code = state.newsCode === 'ALL' ? state.activeCode : state.newsCode;
+  box.hidden = false;
+  btn.disabled = true;
+  box.textContent = `正在结合「${productOf(code).name}」新闻与行情生成趋势研判…`;
+  try {
+    const d = await postJSON('/api/llm/news-analyze', { code });
+    box.textContent = d && d.ok ? d.text : ('分析失败：' + ((d && d.error) || '未知错误'));
+  } catch (e) { box.textContent = '分析失败：' + e.message; }
+  btn.disabled = false;
+}
+
+$('#newsCodeSeg').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-code]'); if (!b) return;
+  state.newsCode = b.dataset.code;
+  for (const x of $('#newsCodeSeg').children) x.classList.toggle('on', x === b);
+  $('#newsLlmResult').hidden = true;
+  loadNews(true).catch(() => {});
+});
+$('#btnNewsRefresh').addEventListener('click', () => loadNews(true).catch(() => {}));
+$('#btnNewsMore').addEventListener('click', () => { state.newsLimit += 30; loadNews(false).catch(() => {}); });
+$('#btnNewsLlm').addEventListener('click', newsLlmAnalyze);
+
 /* ------------------------------------------------------------ db / autofill */
 function renderDbStatus(db) {
   const wrap = $('#dbStatus');
@@ -682,6 +763,7 @@ function switchTab(name) {
   if (name === 'market') { if (state.compare) loadCompare(state.activePeriod).catch(() => {}); else loadKline(state.activeCode, state.activePeriod).catch(() => {}); }
   else if (name === 'forecast') loadForecast().catch(() => {});
   else if (name === 'history') loadHistory(state.histCode).catch(() => {});
+  else if (name === 'news') loadNews(true).catch(() => {});
   else if (name === 'settings') loadDbStatus().catch(() => {});
 }
 

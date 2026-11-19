@@ -97,7 +97,8 @@ def _init_schema(c: sqlite3.Connection) -> None:
             url     TEXT,
             ts      TEXT,
             summary TEXT,
-            codes   TEXT
+            codes   TEXT,
+            impact  TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_news_ts ON news(ts DESC);
 
@@ -144,6 +145,13 @@ def _init_schema(c: sqlite3.Connection) -> None:
         );
         """
     )
+    # v3.2 迁移：旧库 news 表无 impact 列，幂等补列（ALTER 失败多为已存在，忽略）。
+    try:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(news)").fetchall()}
+        if "impact" not in cols:
+            c.execute("ALTER TABLE news ADD COLUMN impact TEXT")
+    except Exception:  # noqa: BLE001
+        pass
     c.commit()
 
 
@@ -295,7 +303,7 @@ def daily_count(code: str) -> int:
 def upsert_news(items: Iterable[dict]) -> int:
     rows = [
         (n["id"], n.get("source"), n.get("title"), n.get("url"),
-         n.get("ts"), n.get("summary"), n.get("codes"))
+         n.get("ts"), n.get("summary"), n.get("codes"), n.get("impact"))
         for n in items
         if n.get("id") and n.get("title")
     ]
@@ -304,8 +312,8 @@ def upsert_news(items: Iterable[dict]) -> int:
     with _lock:
         c = _connect()
         c.executemany(
-            "INSERT OR REPLACE INTO news(id,source,title,url,ts,summary,codes)"
-            " VALUES(?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO news(id,source,title,url,ts,summary,codes,impact)"
+            " VALUES(?,?,?,?,?,?,?,?)",
             rows,
         )
         c.commit()
@@ -531,23 +539,26 @@ def sync_multi_incremental(code: str, minute_bars: list[dict]) -> int:
 def sync_derived_periods(code: str,
                          native: dict[int, list[dict]] | None,
                          daily_bars: list[dict]) -> int:
-    """落库 v3.1 新增派生周期（只补缺/更新尾部桶，不删除历史）。
+    """落库新增派生周期（只补缺/更新尾部桶，不删除历史）。
 
-    - 8h(480m)：由原生 60m 序列按 480 分钟自然桶聚合（外盘无原生则跳过，
-      下次由 /api/sync/repair 用可用序列补）。
+    - 2h(120m)/4h(240m)/8h(480m)：由 60m 序列按目标分钟自然桶聚合。
+      v3.2：60m 源优先取原生 kline_native（内盘），外盘回退本地已聚合的
+      kline_multi 60m（伦铝已有约 139 根 1h），从而外盘也能由 1h 算出 2/4/8h。
     - 周K(1w)/月K(1mo)：由日线按自然周(周一)/自然月(1号)边界聚合。
     返回本轮写入根数。全程 INSERT OR REPLACE 幂等，不触碰已有更早桶。
     """
-    from .config import CALENDAR_PERIODS, DERIVED_FROM_NATIVE
+    from .config import CALENDAR_PERIODS, HOURLY_DERIVED
 
     written = 0
-    for period, base_step, target_step in DERIVED_FROM_NATIVE:
-        base = (native or {}).get(base_step)
-        if not base:
-            continue
-        agg = aggregate_bars(base, target_step * 60_000)
-        if agg:
-            written += upsert_multi(code, period, agg)
+    # 60m 基准序列：原生优先；外盘无原生则回退本地 kline_multi 的 60m。
+    base60 = (native or {}).get(60)
+    if not base60:
+        base60 = get_multi(code, "60m", 4000)
+    if base60:
+        for period, target_step in HOURLY_DERIVED:
+            agg = aggregate_bars(base60, target_step * 60_000)
+            if agg:
+                written += upsert_multi(code, period, agg)
     if daily_bars:
         for period, kind in CALENDAR_PERIODS:
             agg = aggregate_calendar(daily_bars, kind)

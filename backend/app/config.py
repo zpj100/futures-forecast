@@ -92,9 +92,13 @@ MULTI_PERIODS = [("5m", 5), ("15m", 15), ("30m", 30), ("60m", 60)]
 # 源站原生分钟周期（Sina getFewMinLine type=分钟数；实测 120/240 可用，>=480 返回 0）。
 # 5/15/30/60/120/240 直采落 kline_native；外盘无原生历史，跳过。
 NATIVE_STEPS = (5, 15, 30, 60, 120, 240)
-# 由原生序列二次聚合的派生周期 (period, 基础原生 step 分钟, 目标 step 分钟)。
-# 8h 用 60m 原生按 480min 自然桶聚合（1m 仅 1023 根，不足以覆盖 8h 有意义历史）。
-DERIVED_FROM_NATIVE = [("480m", 60, 480)]
+# 由 60m 序列二次聚合的小时级周期 (period, 目标 step 分钟)。
+# v3.2：内盘 2h/4h 虽有原生直采(kline_native)，但外盘(AHD)无原生 type=120/240，
+# 故统一支持「从 60m 聚合」兜底：60m 优先取原生 kline_native，外盘回退 kline_multi。
+# 8h 同样由 60m 聚合（1m 仅 1023 根，不足以覆盖 8h 有意义历史）。
+HOURLY_DERIVED = [("120m", 120), ("240m", 240), ("480m", 480)]
+# 兼容旧引用：DERIVED_FROM_NATIVE 保留，语义改为「由 60m 聚合的小时级周期」。
+DERIVED_FROM_NATIVE = [(p, 60, step) for p, step in HOURLY_DERIVED]
 # 由日线按自然日历边界聚合成周K/月K (period, kind)；kind: week=周一为起点 / month=1号为起点。
 CALENDAR_PERIODS = [("1w", "week"), ("1mo", "month")]
 
@@ -111,8 +115,8 @@ AGG_MULTI_PERIODS = ("5m", "15m", "30m", "60m", "480m", "1w", "1mo")
 SNAPSHOT_INTERVAL = int(os.getenv("FF_SNAPSHOT_INTERVAL", "3"))
 # Seconds between minute-kline refreshes.
 KLINE_INTERVAL = int(os.getenv("FF_KLINE_INTERVAL", "60"))
-# Seconds between news refreshes.
-NEWS_INTERVAL = int(os.getenv("FF_NEWS_INTERVAL", "300"))
+# Seconds between news refreshes. v3.2：30 分钟自动搜索一次新闻。
+NEWS_INTERVAL = int(os.getenv("FF_NEWS_INTERVAL", "1800"))
 
 HTTP_TIMEOUT = float(os.getenv("FF_HTTP_TIMEOUT", "10"))
 HTTP_UA = (

@@ -15,6 +15,8 @@
     period: '1m',
     tab: 'market',
     histCode: '',
+    newsCode: 'ALL',  // v3.2 新闻：ALL=混合流（时间倒序）；其余为品种筛选
+    newsLimit: 30,
     settings: {},
     update: null,
     llmBusy: false,
@@ -60,9 +62,9 @@
     { k: '120m', label: '2时', step: 120 },
     { k: '240m', label: '4时', step: 240 },
     { k: '480m', label: '8时', step: 480 },
+    { k: '1d', label: '日线', step: 0 },
     { k: '1w', label: '周K', step: 0 },   // 自然周K，服务端权威，本地不按1m回退聚合
-    { k: '1mo', label: '月K', step: 0 },  // 自然月K，服务端权威
-    { k: '1d', label: '日线', step: 0 }
+    { k: '1mo', label: '月K', step: 0 }   // 自然月K，服务端权威
   ];
 
   var INTERVALS = [
@@ -1838,6 +1840,89 @@
     }
   }
 
+  // ---------------- 新闻（v3.2，数据来自服务端 /api/news） ----------------
+
+  function newsImpactClass(x) {
+    return x === '利好' ? 'up' : (x === '利空' ? 'down' : '');
+  }
+
+  function fmtNewsTime(ts) {
+    if (!ts) return '';
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return String(ts).slice(0, 16);
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' '
+      + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  function renderNews(d) {
+    var box = $('#newsList');
+    if (!box) return;
+    var items = (d && d.news) || [];
+    if (d && d.note) {
+      var meta = $('#newsMeta');
+      if (meta) meta.textContent = '每 ' + (d.interval_min || 30) + ' 分钟自动采集 · ' + d.note;
+    }
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">暂无该品种新闻（每 30 分钟采集一次）</div>';
+      return;
+    }
+    var html = '';
+    var codeLabels = { AL: '电解铝', AO: '氧化铝', AHD: '伦铝' };
+    items.forEach(function (n) {
+      var imp = n.impact || '中性';
+      html += '<div class="news-item">'
+        + '<div class="news-item-head">'
+        + '<span class="news-impact ' + newsImpactClass(imp) + '">' + esc(imp) + '</span>';
+      if (S.newsCode === 'ALL' && n.codes) {
+        var tags = String(n.codes).split(',').map(function (c) { return codeLabels[c] || c; }).join('/');
+        html += '<span class="news-code-tag">' + esc(tags) + '</span>';
+      }
+      html += '<span class="muted">' + esc(n.source || '') + '</span>'
+        + '<span class="muted">' + fmtNewsTime(n.ts) + '</span>'
+        + '</div>';
+      if (n.url) {
+        html += '<a class="news-title" href="' + esc(n.url) + '" target="_blank" rel="noopener noreferrer">' + esc(n.title || '') + '</a>';
+      } else {
+        html += '<div class="news-title">' + esc(n.title || '') + '</div>';
+      }
+      if (n.summary) html += '<div class="news-summary muted">' + esc(n.summary) + '</div>';
+      html += '</div>';
+    });
+    box.innerHTML = html;
+    var more = $('#newsMore');
+    if (more) more.hidden = items.length < S.newsLimit;
+  }
+
+  function loadNews(reset) {
+    if (reset) S.newsLimit = 30;
+    var box = $('#newsList');
+    if (box && reset) box.innerHTML = '<div class="empty">加载中…</div>';
+    // 确保服务端地址已配置（不开对照）
+    var e0 = dbApplyBase(S.db.base, false);
+    if (e0) { renderNews({ news: [] }); return; }
+    var codeParam = S.newsCode === 'ALL' ? '' : '&code=' + encodeURIComponent(S.newsCode);
+    var d = dbGet('/api/news?limit=' + S.newsLimit + codeParam);
+    if (d && d.__err) { renderNews({ news: [] }); return; }
+    renderNews(d);
+  }
+
+  function newsLlmAnalyze() {
+    var box = $('#newsLlmResult');
+    var btn = $('#btnNewsLlm');
+    if (!box || !btn) return;
+    // 混合流模式用当前行情品种；已筛选则用筛选品种
+    var code = S.newsCode === 'ALL' ? S.code : S.newsCode;
+    box.hidden = false;
+    btn.disabled = true;
+    box.textContent = '正在结合当前品种新闻与行情生成趋势研判…';
+    var e0 = dbApplyBase(S.db.base, false);
+    if (e0) { box.textContent = '服务端地址无效，请先在设置-数据库同步配置'; btn.disabled = false; return; }
+    var d = dbPost('/api/llm/news-analyze', JSON.stringify({ code: code }));
+    if (d && d.__err) { box.textContent = '分析失败：' + d.__err; btn.disabled = false; return; }
+    box.textContent = (d && d.ok) ? d.text : ('分析失败：' + ((d && d.error) || '未知错误'));
+    btn.disabled = false;
+  }
+
   // ---------------- 大模型 ----------------
 
   function runLlm() {
@@ -2210,6 +2295,7 @@
         });
         window.scrollTo(0, 0);
         if (tab === 'history') loadHistory();
+        if (tab === 'news') loadNews(true);
         if (tab === 'settings') loadSettings();
         if (tab === 'forecast') renderForecast();
       });
@@ -2362,6 +2448,21 @@
 
     // 大模型
     $('#btnLlm').addEventListener('click', runLlm);
+
+    // 新闻（v3.2）
+    $('#newsChips').addEventListener('click', function (e) {
+      var b = e.target.closest('button[data-code]');
+      if (!b) return;
+      S.newsCode = b.getAttribute('data-code');
+      Array.prototype.forEach.call($('#newsChips').querySelectorAll('button'), function (x) {
+        x.classList.toggle('on', x === b);
+      });
+      var lr = $('#newsLlmResult'); if (lr) lr.hidden = true;
+      loadNews(true);
+    });
+    $('#btnNewsRefresh').addEventListener('click', function () { loadNews(true); });
+    $('#btnNewsMore').addEventListener('click', function () { S.newsLimit += 30; loadNews(false); });
+    $('#btnNewsLlm').addEventListener('click', newsLlmAnalyze);
 
     // 设置保存
     $('#btnLlmSave').addEventListener('click', function () {

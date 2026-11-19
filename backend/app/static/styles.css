@@ -399,3 +399,33 @@ nav.tabs#topTabs button.on{
 .login-err[hidden]{display:none}
 .login-btn{width:100%;margin-top:16px;padding:10px;font-size:14.5px;letter-spacing:2px}
 .login-tip{margin:14px 0 0;font-size:11px}
+
+/* ---------------------------------------------------------- 新闻栏目 */
+.news-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 14px}
+.news-list{display:flex;flex-direction:column;gap:10px;max-height:62vh;overflow:auto;padding-right:4px}
+.news-item{
+  border:1px solid var(--line-soft);border-radius:10px;padding:11px 13px;
+  background:var(--bg-soft);
+}
+.news-item-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:5px}
+.news-impact{
+  font-size:11px;font-weight:600;padding:2px 8px;border-radius:10px;
+  border:1px solid var(--line);
+}
+.news-impact.up{color:var(--up);border-color:rgba(246,70,93,.4);background:rgba(246,70,93,.1)}
+.news-impact.down{color:var(--down);border-color:rgba(14,203,129,.4);background:rgba(14,203,129,.1)}
+.news-title{
+  display:block;color:var(--fg);font-size:13.5px;line-height:1.45;
+  text-decoration:none;font-weight:520;
+}
+a.news-title:hover{color:var(--accent);text-decoration:underline}
+.news-summary{margin-top:4px;line-height:1.5;font-size:12px}
+.news-more{display:flex;justify-content:center;margin-top:12px}
+.news-llm-result{
+  margin:12px 0;padding:14px;border:1px solid var(--line);border-radius:10px;
+  background:var(--panel-2);white-space:pre-wrap;line-height:1.7;font-size:13px;
+}
+.news-code-tag{
+  font-size:10.5px;padding:2px 7px;border-radius:9px;
+  background:var(--accent-soft);color:var(--accent);
+}

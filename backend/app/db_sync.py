@@ -100,8 +100,9 @@ def _source_note(period):
     if period == "1d":
         return "1d 来自 kline_day，字符串 ts 已统一转 UTC 毫秒整数"
     if period in NEW_NATIVE_PERIODS:
-        return (f"{period} 取自服务端权威原生周期 kline_native（Sina type="
-                f"{period[:-1]} 直采，内盘，不经 1m 聚合）；无则手机上传 kline_app")
+        return (f"{period} 内盘取自服务端权威原生 kline_native（Sina type="
+                f"{period[:-1]} 直采）；外盘无原生则回退由 60m 聚合的 kline_multi；"
+                "再无则手机上传 kline_app")
     if period in NEW_DERIVED_PERIODS:
         if period == "480m":
             return "8h(480m) 由原生 60m 按 480 分钟自然桶聚合落 kline_multi；无则手机 kline_app"
@@ -126,8 +127,10 @@ def _export_rows(code, period):
     elif period == "1d":
         raw = store.get_daily(code, _ALL)               # ts 字符串
         rows = [_norm_bar(store.bar_ts_ms(b.get("ts")), b) for b in raw]
-    elif period in NEW_NATIVE_PERIODS:  # 2h/4h 原生直采：优先 kline_native
+    elif period in NEW_NATIVE_PERIODS:  # 2h/4h：内盘原生 kline_native，外盘回退 60m 聚合 kline_multi
         raw = store.get_native(code, period, _ALL)
+        if not raw:
+            raw = store.get_multi(code, period, _ALL)
         if not raw:
             raw = store.get_app(code, period, _ALL)
         rows = [_norm_bar(b.get("ts"), b) for b in raw]

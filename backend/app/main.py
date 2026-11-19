@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from . import auth, autofill, collector, llm, store
 from . import db_sync
 from .config import (AGG_MULTI_PERIODS, ALL_PERIODS, APP_HORIZONS, HORIZONS,
-                     MULTI_PERIODS, NATIVE_STEPS, NEW_DERIVED_PERIODS,
+                     MULTI_PERIODS, NATIVE_STEPS, NEWS_INTERVAL, NEW_DERIVED_PERIODS,
                      NEW_NATIVE_PERIODS, PRODUCTS, PRODUCT_BY_CODE, STATIC_DIR)
 from .datasource.http_util import close_client
 from .datasource.sina import _drop_future
@@ -260,7 +260,9 @@ async def forecast_refresh(code: str | None = None):
 async def news(limit: int = Query(40, ge=5, le=200),
                code: str | None = None):
     items = store.get_news(limit, code)
-    return {"news": items, "count": len(items)}
+    from .datasource.news import NEWS_SOURCES_NOTE
+    return {"news": items, "count": len(items), "note": NEWS_SOURCES_NOTE,
+            "interval_min": NEWS_INTERVAL // 60}
 
 
 @app.get("/api/analysis")
@@ -291,7 +293,7 @@ async def analysis():
 
 APP_PERIODS = ALL_PERIODS  # v3.1 扩到 13 档（含 2h/4h/8h/周K/月K）
 # 可聚合回补周期（从本地已有序列重算）；2h/4h 为原生直采，靠体检触发重新抓取补缺。
-APP_REPAIR_PERIODS = ("1m", "5m", "15m", "30m", "60m", "480m", "1w", "1mo", "1d")
+APP_REPAIR_PERIODS = ("1m", "5m", "15m", "30m", "60m", "120m", "240m", "480m", "1w", "1mo", "1d")
 CHECK_DAYS = 7
 _CHECK_MS = CHECK_DAYS * 86400_000
 REPAIR_BATCH = 300
@@ -349,8 +351,10 @@ def _app_kline_bars(code, period, limit):
             ts = store.bar_ts_ms(b.get("ts"))
             if ts is not None and b.get("c") is not None:
                 bars.append(_ohlcv(b, ts))
-    elif period in NEW_NATIVE_PERIODS:  # 2h/4h 原生，优先 kline_native
+    elif period in NEW_NATIVE_PERIODS:  # 2h/4h：内盘原生 kline_native，外盘回退 60m 聚合的 kline_multi
         raw = store.get_native(code, period, limit)
+        if not raw:
+            raw = store.get_multi(code, period, limit)
         if not raw:
             raw = store.get_app(code, period, limit)
         bars = [_ohlcv(b) for b in raw]
@@ -432,15 +436,18 @@ def _run_check():
         #  - 周K/月K：由完整日线按自然周/月边界聚合，取最近若干桶为窗口
         #    （自然月 1 号可能早于 cut，用「最近 N 桶」而非时间 cut 过滤）。
         native = getattr(collector.state, "native", {}).get(code, {})
+        # v3.2：外盘无原生，60m 回退 kline_multi，用于 2/4/8h 基准
+        base60 = (native.get(60) or store.get_native(code, "60m", 4000)
+                  or store.get_multi(code, "60m", 4000))
         for p in NEW_NATIVE_PERIODS:
             step = int(p[:-1])
-            src = native.get(step) or store.get_native(code, p, 1200)
+            src = (native.get(step) or store.get_native(code, p, 1200)
+                   or (store.aggregate_bars(base60, step * 60_000) if base60 else []))
             w = [b["ts"] for b in src if b.get("ts") and b["ts"] >= cut]
             jobs.append((p, w, set(w)))
         for p in NEW_DERIVED_PERIODS:
             if p == "480m":
-                base60 = native.get(60) or store.get_native(code, "60m", 1200)
-                agg = store.aggregate_bars(base60, 480 * 60_000)
+                agg = store.aggregate_bars(base60, 480 * 60_000) if base60 else []
                 expected = [b["ts"] for b in agg if b["ts"] >= cut]
             elif p == "1w":
                 agg = store.aggregate_calendar(day_all, "week")
@@ -614,9 +621,12 @@ async def sync_repair():
                         rec["written"] = len(minute)   # 源站落库基准本身，不写回
                     elif period == "1d":
                         rec["written"] = len(day)
-                    elif period == "480m":
-                        base60 = native.get(60) or store.get_native(code, "60m", 1200)
-                        agg = store.aggregate_bars(base60, 480 * 60_000)
+                    elif period in ("120m", "240m", "480m"):
+                        # v3.2：60m 源优先原生，外盘回退 kline_multi 的 60m，再由 1h 聚合出 2/4/8h。
+                        base60 = (native.get(60) or store.get_native(code, "60m", 4000)
+                                  or store.get_multi(code, "60m", 4000))
+                        step_min = {"120m": 120, "240m": 240, "480m": 480}[period]
+                        agg = store.aggregate_bars(base60, step_min * 60_000)
                         rec["written"] = len(agg)
                         for i in range(0, len(agg), REPAIR_BATCH):
                             rec["added"] += store.upsert_multi(
@@ -755,6 +765,19 @@ async def llm_analyze(payload: dict):
         return await llm.analyze(code, period)
     except Exception as e:  # noqa: BLE001
         return _fail(e, "llm/analyze")
+
+
+@app.post("/api/llm/news-analyze")
+async def llm_news_analyze(payload: dict):
+    """新闻面大模型研判：新闻 + 当前行情 + 量化预测一起喂给 LLM。"""
+    try:
+        code = payload.get("code", "AL")
+        if code not in PRODUCT_BY_CODE:
+            return _unknown()
+        news_limit = min(50, max(5, int(payload.get("news_limit", 20))))
+        return await llm.analyze_news(code, news_limit)
+    except Exception as e:  # noqa: BLE001
+        return _fail(e, "llm/news-analyze")
 
 
 def _origin_allowed(origin: str | None, host: str | None = None) -> bool:

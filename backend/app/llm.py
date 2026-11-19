@@ -101,20 +101,20 @@ def _build_prompt(code: str, period: str) -> str:
     return "\n".join(lines)
 
 
-async def analyze(code: str, period: str | None = None) -> dict:
+async def _call(prompt: str, max_tokens: int = 800) -> dict:
+    """公用 LLM 调用：密钥不出服务端，返回 {ok,text,model} 或 {ok:False,error}。"""
     cfg = _load()
     base = (cfg.get("base") or _DEFAULT_BASE).rstrip("/")
     model = cfg.get("model") or _DEFAULT_MODEL
     key = cfg.get("key") or ""
     if not key:
         return {"ok": False, "error": "未配置 LLM Key（设置页填写后重试）"}
-    prompt = _build_prompt(code, period or "1m")
     url = base + "/chat/completions"
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.3,
-        "max_tokens": 800,
+        "max_tokens": max_tokens,
     }
     headers = {"Authorization": f"Bearer {key}",
                "Content-Type": "application/json"}
@@ -128,5 +128,52 @@ async def analyze(code: str, period: str | None = None) -> dict:
             text = data["choices"][0]["message"]["content"]
             return {"ok": True, "text": text, "model": model}
     except Exception as e:  # noqa: BLE001
-        log.exception("llm analyze 失败")
+        log.exception("llm call 失败")
         return {"ok": False, "error": type(e).__name__}
+
+
+async def analyze(code: str, period: str | None = None) -> dict:
+    return await _call(_build_prompt(code, period or "1m"))
+
+
+def _build_news_prompt(code: str, news_limit: int = 20) -> str:
+    """拼装新闻研判提示词：该品种近期新闻（含影响标签）+ 当前行情 + 量化预测。"""
+    from .config import PRODUCT_BY_CODE
+    name = (PRODUCT_BY_CODE.get(code) or {}).get("name", code)
+    # 近期新闻（按品种过滤，最新在前）
+    items = store.get_news(news_limit, code) if code in PRODUCT_BY_CODE else []
+    news_lines = []
+    for n in items:
+        impact = n.get("impact") or "未标注"
+        news_lines.append(
+            f"- [{n.get('ts','')[:16]}] {n.get('source','')}｜{impact}｜"
+            f"{n.get('title','')}")
+        if n.get("summary"):
+            news_lines.append(f"    {n['summary'][:120]}")
+    # 当前行情
+    bars = store.get_minute(code, 60)
+    last_price = bars[-1]["c"] if bars else None
+    # 量化预测
+    fc = collector.state.forecast.get(code) or {}
+    horizons = fc.get("horizons", [])
+    fc_lines = [f"  {h.get('label')}: {h.get('direction')} "
+                f"(p_up={h.get('p_up')}, 置信={h.get('confidence')}, "
+                f"预期变动={h.get('exp_move_pct')}%)" for h in horizons]
+    lines = [
+        f"你是期货基本面与量化结合的分析师。品种：{code}（{name}）。",
+        f"当前最新价：{last_price}。" if last_price is not None else "当前无行情。",
+        "近期相关新闻（最新在前，含关键词影响标签，仅供参考）：",
+        "\n".join(news_lines) if news_lines else "  暂无该品种近期新闻。",
+        "量化模型多周期方向预测：" if fc_lines else "量化模型暂无预测。",
+        "\n".join(fc_lines),
+        "请综合新闻面（供需/库存/政策/宏观）与当前价格、量化信号，用中文给出：",
+        "1) 近期价格趋势研判（偏多/偏空/震荡）；2) 关键驱动因素（引用具体新闻）；",
+        "3) 支撑与压力位参考；4) 风险提示。控制在 400 字以内。",
+        "注意：关键词影响标签为粗略规则标注，请结合新闻标题独立判断，不要编造数据。",
+    ]
+    return "\n".join(lines)
+
+
+async def analyze_news(code: str, news_limit: int = 20) -> dict:
+    """新闻面 + 行情 + 量化预测的大模型趋势研判。"""
+    return await _call(_build_news_prompt(code, news_limit), max_tokens=1000)

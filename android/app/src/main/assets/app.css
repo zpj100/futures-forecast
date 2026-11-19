@@ -600,8 +600,8 @@ html.light .btn.danger { background: #ffffff; color: var(--up); border-color: rg
   left: 0; right: 0; bottom: 0;
   z-index: 30;
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  grid-template-columns: repeat(5, 1fr);
+  padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
   background: var(--tab-bg);
   backdrop-filter: blur(18px);
   border-top: 1px solid var(--line);
@@ -764,3 +764,30 @@ html.light .lm-t { color: #16324f; }
 .login-err[hidden]{display:none}
 .login-tip{margin-top:14px;font-size:11px}
 .login-card .row-btns .btn{letter-spacing:3px;font-size:14px}
+
+/* ---------------- v3.2 新闻栏目 ---------------- */
+.news-item{
+  border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:9px;
+  background:var(--chip-bg);
+}
+.news-item-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+.news-impact{
+  font-size:10px;font-weight:600;padding:2px 7px;border-radius:9px;border:1px solid var(--line2);
+}
+.news-impact.up{color:var(--up);border-color:rgba(246,70,93,.4);background:rgba(246,70,93,.1)}
+.news-impact.down{color:var(--down);border-color:rgba(46,189,133,.4);background:rgba(46,189,133,.1)}
+.news-title{
+  display:block;color:var(--text);font-size:13px;line-height:1.45;
+  text-decoration:none;font-weight:520;margin-top:3px;
+}
+a.news-title:hover{color:var(--cyan)}
+.news-summary{margin-top:4px;font-size:11px;line-height:1.5}
+.news-llm-result{
+  margin-top:10px;padding:11px;border:1px solid var(--line2);border-radius:10px;
+  background:rgba(34,211,238,.04);white-space:pre-wrap;line-height:1.7;font-size:12px;
+}
+.news-list .empty{padding:18px 0}
+.news-code-tag{
+  font-size:10px;padding:2px 6px;border-radius:8px;
+  background:rgba(34,211,238,.10);color:var(--cyan);
+}

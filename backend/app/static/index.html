@@ -14,7 +14,7 @@
         <path d="M3 17l5-6 4 4 5-8 4 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="brand-name">期货趋势预测</span>
-      <span id="brandVer" class="brand-ver">v3.1.0</span>
+      <span id="brandVer" class="brand-ver">v3.2.0</span>
     </div>
     <div class="status">
       <span id="connDot" class="dot offline"></span>
@@ -29,6 +29,7 @@
     <button class="tab on" data-tab="market">行情</button>
     <button class="tab" data-tab="forecast">预测</button>
     <button class="tab" data-tab="history">历史</button>
+    <button class="tab" data-tab="news">新闻</button>
     <button class="tab" data-tab="settings">设置</button>
   </nav>
 
@@ -52,9 +53,9 @@
           <button data-period="120m" title="2小时">2时</button>
           <button data-period="240m" title="4小时">4时</button>
           <button data-period="480m" title="8小时">8时</button>
+          <button data-period="1d">日线</button>
           <button data-period="1w" title="自然周K">周K</button>
           <button data-period="1mo" title="自然月K">月K</button>
-          <button data-period="1d">日线</button>
         </div>
         <div class="chart-wrap">
           <canvas id="mainChart" role="img" aria-label="价格走势图"></canvas>
@@ -106,6 +107,29 @@
           <tbody id="histBody"></tbody>
         </table>
         <p class="muted sm">命中率 = 预测方向（涨/跌）与后续实际涨跌一致的比例；「震荡/数据不足」不计入样本。窗口默认 30 天。</p>
+      </div>
+    </section>
+
+    <!-- ===================== 新闻 ===================== -->
+    <section class="view" id="v-news">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>铝产业链新闻</h2>
+          <div class="seg sm" id="newsCodeSeg" role="group" aria-label="新闻品种筛选">
+            <button data-code="ALL" class="on">全部</button>
+            <button data-code="AL">电解铝</button>
+            <button data-code="AO">氧化铝</button>
+            <button data-code="AHD">伦铝</button>
+          </div>
+        </div>
+        <p class="muted sm" id="newsMeta">每 30 分钟自动采集 · 影响标签为关键词规则粗标，仅供参考</p>
+        <div class="news-actions">
+          <button id="btnNewsRefresh" class="btn ghost">刷新新闻</button>
+          <button id="btnNewsLlm" class="btn">大模型新闻预测分析</button>
+        </div>
+        <div id="newsLlmResult" class="news-llm-result" hidden></div>
+        <div id="newsList" class="news-list"><p class="muted sm">加载中…</p></div>
+        <div id="newsMore" class="news-more" hidden><button id="btnNewsMore" class="btn ghost">加载更多</button></div>
       </div>
     </section>
 
